@@ -55,46 +55,39 @@ static class PopupPerformanceChecks
             await Task.Delay(100);
             using var main = Measure("main constructor", () => new MainPopup(config, launcher));
             using var actions = Measure("actions constructor", () => (Form)Activator.CreateInstance(App.GetType("Quickstart.UI.AiActionPickerPopup")!, config)!);
-            using var host = Measure("middle constructor", () => (Form)Activator.CreateInstance(App.GetType("Quickstart.UI.MiddleClickPopup")!)!);
+            using var host = Measure("middle constructor", () => new FileSearchPopup(config, launcher, compact: true));
             var layouts = 0;
             CountLayouts(main, () => layouts++); CountLayouts(actions, () => layouts++); CountLayouts(host, () => layouts++);
             var drawRows = 0;
             Field<ListView>(main, "_listView").DrawItem += (_, _) => drawRows++;
             var point = new System.Drawing.Point(800, 400);
             if (args.Contains("--prewarm"))
-                Measure("hidden prewarm", () => Call(host, "Prewarm", main, actions, point));
+                Measure("hidden prewarm", () => App.GetType("Quickstart.Utils.PopupWarmup")!.GetMethod("CreateHiddenHandles")!.Invoke(null, [host]));
             var first = new List<double>();
             for (var i = 0; i < 8; i++)
             {
                 layouts = drawRows = 0;
                 var clock = Stopwatch.StartNew();
-                Measure($"middle show {i}", () => Call(host, "ShowPanels", main, actions, point, source.Handle));
+                Measure($"middle show {i}", () => Call(host, "ShowMiddleSearch", point, source.Handle));
                 first.Add(clock.Elapsed.TotalMilliseconds);
                 await Task.Delay(50);
                 Console.WriteLine($"  layout events={layouts}, row paints={drawRows}");
-                Call(host, "HidePanels");
+                host.Hide();
                 await Task.Delay(30);
             }
             Console.WriteLine($"RESULT middle warm median={first.Skip(1).Order().ElementAt(3):F1} ms");
-            Measure("phase prepare group", () => Call(host, "PreparePanels", main, actions, point, source.Handle));
-            host.GetType().GetField("_arranging", Flags)!.SetValue(host, true);
-            Measure("phase attach", () => { Call(host, "Attach", main); Call(host, "Attach", actions); });
-            Measure("phase show main", main.Show);
-            Measure("phase show actions", actions.Show);
-            Measure("phase interactive", () => Call(actions, "EnterInteractiveMode"));
-            Measure("phase show bar", host.Show);
-            Measure("phase focus", () =>
-            {
-                App.GetType("Quickstart.Utils.WindowActivator")!.GetMethod("TryForceForeground")!.Invoke(null, [host.Handle]);
-                Field<TextBox>(host, "_query").Focus();
-            });
-            host.GetType().GetField("_arranging", Flags)!.SetValue(host, false);
-            Call(host, "HidePanels");
             for (var i = 0; i < 3; i++)
             {
                 Measure($"main prepare {i}", () => Call(main, "PrepareAtGesturePoint", point, source.Handle));
                 Measure($"actions prepare {i}", () => Call(actions, "PrepareAtGesturePoint", point));
             }
+            using var client = new AiClient();
+            using var ai = new AiPopup(config, new AiInputCaptureService(), new AiFileContentReader(), client);
+            var sample = "# 中文标题\n- 路径 C:\\项目\\{稿} 😀\n```text\n{\\rtf1} <literal>\n```";
+            Measure("AI render 500 lines", () => Call(ai, "SetResultMarkdown", string.Join('\n', Enumerable.Repeat(sample, 100))));
+            var rendered = Field<RichTextBox>(ai, "_resultBox").Text;
+            if (!rendered.Contains(@"路径 C:\项目\{稿} 😀") || !rendered.Contains(@"{\rtf1} <literal>"))
+                throw new Exception("Formatted output lost Unicode or literal text");
             using var search = Measure("search constructor", () => new FileSearchPopup(config, launcher));
             var warmup = App.GetType("Quickstart.Utils.PopupWarmup")!;
             var foreground = GetForegroundWindow();

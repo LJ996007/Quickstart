@@ -39,7 +39,7 @@ static class DisplayChecks
             config.Config.Entries.Add(new Quickstart.Models.QuickEntry { Name = $"显示测试 {i}", Type = Quickstart.Models.EntryType.Folder, Path = AppPaths.Root });
         using var main = new MainPopup(config, new ProcessLauncher(config));
         using var actions = (Form)Activator.CreateInstance(AppType("UI.AiActionPickerPopup"), config)!;
-        using var host = (Form)Activator.CreateInstance(AppType("UI.MiddleClickPopup"))!;
+        using var host = new FileSearchPopup(config, new ProcessLauncher(config), compact: true);
         using var aiClient = new AiClient();
         using var ai = new AiPopup(config, new AiInputCaptureService(), new AiFileContentReader(), aiClient);
         using var radial = (Form)Activator.CreateInstance(AppType("UI.RadialMenuPopup"), config, new ProcessLauncher(config), null)!;
@@ -73,7 +73,13 @@ static class DisplayChecks
         foreach (var screen in Screen.AllScreens.Reverse().Concat(Screen.AllScreens))
         {
             var point = new Point(screen.WorkingArea.Left + screen.WorkingArea.Width / 2, screen.WorkingArea.Top + screen.WorkingArea.Height / 2);
-            Call(host, "ShowPanels", main, actions, point, IntPtr.Zero);
+            main.ShowAtGesturePoint(point, IntPtr.Zero);
+            SaveRender(main, "launcher");
+            main.Hide();
+            Call(actions, "ShowAtGesturePoint", point);
+            SaveRender(actions, "actions");
+            actions.Hide();
+            Call(host, "ShowMiddleSearch", point, IntPtr.Zero);
             Application.DoEvents();
             foreach (var form in new Form[] { main, actions, host })
             {
@@ -82,10 +88,8 @@ static class DisplayChecks
             }
             var addButton = Field<Button>(main, "_addButton");
             Check(Math.Abs(addButton.Height - 28 * main.DeviceDpi / 96d) <= 1, $"Toolbar scaled twice: height={addButton.Height}, dpi={main.DeviceDpi}");
-            SaveRender(main, "launcher");
-            SaveRender(actions, "actions");
             SaveRender(host, "search-bar");
-            Call(host, "HidePanels");
+            host.Hide();
 
             using var overlay = (Form)Activator.CreateInstance(AppType("UI.RegionCaptureOverlay"), Instance, null, [screen.Bounds], null)!;
             overlay.Show();

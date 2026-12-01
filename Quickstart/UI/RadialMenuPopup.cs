@@ -177,9 +177,11 @@ internal sealed class RadialMenuPopup : Form
     private IntPtr _oldMemBmp;
     private bool _layerReady;
     /// <summary>静态层缓存签名（只由标签集合与计数决定）：滑动手势过程中静态层不再重建。</summary>
-    private string? _cachedTabsSignatureForStatic;
+    private (TabKind Kind, int Count)[] _staticTabs = [];
     /// <summary>分类环底 + 分割线 + 标签文字；高亮、分组外环、中心圆改为每帧叠加绘制。</summary>
     private Bitmap? _staticLayer;
+    private BitmapData? _staticPixels;
+    private IntPtr _layerPixels;
 
     // 手势跟踪阶段：NOACTIVATE；松手后进入交互模式：可点选 / ESC / 点外部关闭。
     private bool _gestureMode = true;
@@ -818,9 +820,14 @@ internal sealed class RadialMenuPopup : Form
 
     private void InvalidateStaticLayer()
     {
+        if (_staticPixels != null)
+        {
+            _staticLayer!.UnlockBits(_staticPixels);
+            _staticPixels = null;
+        }
         _staticLayer?.Dispose();
         _staticLayer = null;
-        _cachedTabsSignatureForStatic = null;
+
     }
 
     private void DisposeLayerResources()
@@ -834,6 +841,7 @@ internal sealed class RadialMenuPopup : Form
         }
         _layerBmp?.Dispose();
         _layerBmp = null;
+        _layerPixels = IntPtr.Zero;
 
         if (_layerReady)
         {
@@ -888,6 +896,7 @@ internal sealed class RadialMenuPopup : Form
         _oldMemBmp = SelectObject(_memDc, _hLayerBmp);
         // GDI+ writes directly into the premultiplied-alpha bitmap selected into
         // the native DC. No full bitmap copy or HBITMAP allocation per frame.
+        _layerPixels = pixels;
         _layerBmp = new Bitmap(Width, Height, Width * 4, PixelFormat.Format32bppPArgb, pixels);
         _layerGfx = Graphics.FromImage(_layerBmp);
         _layerGfx.CompositingMode = CompositingMode.SourceOver;
@@ -933,7 +942,7 @@ internal sealed class RadialMenuPopup : Form
             BeginInvoke(() =>
             {
                 _renderPending = false;
-                if (!IsDisposed && IsHandleCreated && Visible)
+                if (!IsDisposed && IsHandleCreated && Visible && !_animating)
                     RenderLayered(fast: false);
             });
         }
@@ -973,13 +982,24 @@ internal sealed class RadialMenuPopup : Form
 
         // 静态层：分类环底与标签文字（滑动手势过程中不再重建）
         EnsureStaticLayer(fast);
-        if (_staticLayer != null)
+        // Both surfaces are top-down PArgb. Restore the background without asking
+        // GDI+ to sample and composite an entire monitor-scaled bitmap each frame.
+        if (_staticPixels is { } pixels)
         {
-            // Copy the entire premultiplied surface, including transparent pixels,
-            // in one pass. Overlay the changing parts with normal alpha blending.
-            g.CompositingMode = CompositingMode.SourceCopy;
-            g.DrawImageUnscaled(_staticLayer, 0, 0);
-            g.CompositingMode = CompositingMode.SourceOver;
+            unsafe
+            {
+                var destination = (byte*)_layerPixels;
+                var source = (byte*)pixels.Scan0;
+                int stride = _layerBmp.Width * 4;
+                if (stride == pixels.Stride)
+                {
+                    long bytes = (long)stride * _layerBmp.Height;
+                    Buffer.MemoryCopy(source, destination, bytes, bytes);
+                }
+                else
+                    for (int y = 0; y < _layerBmp.Height; y++)
+                        Buffer.MemoryCopy(source + y * pixels.Stride, destination + y * stride, stride, stride);
+            }
         }
 
         // 动态叠加：随指针实时变化，但每帧只画命中的少数扇区，成本远低于重建静态层
@@ -1001,39 +1021,37 @@ internal sealed class RadialMenuPopup : Form
     /// </summary>
     private void EnsureStaticLayer(bool fast)
     {
-        var signature = BuildTabsSignature();
         if (_staticLayer != null
             && _staticLayer.Width == Width
             && _staticLayer.Height == Height
-            && string.Equals(_cachedTabsSignatureForStatic, signature, StringComparison.Ordinal))
+            && StaticTabsMatch())
         {
             return;
         }
 
-        _staticLayer?.Dispose();
+        InvalidateStaticLayer();
         _staticLayer = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb);
-        using var g = Graphics.FromImage(_staticLayer);
-        g.Clear(Color.Transparent);
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.PixelOffsetMode = fast ? PixelOffsetMode.Default : PixelOffsetMode.HighQuality;
-        g.CompositingQuality = fast ? CompositingQuality.HighSpeed : CompositingQuality.HighQuality;
-        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        using (var g = Graphics.FromImage(_staticLayer))
+        {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = fast ? PixelOffsetMode.Default : PixelOffsetMode.HighQuality;
+            g.CompositingQuality = fast ? CompositingQuality.HighSpeed : CompositingQuality.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
-        DrawSegmentsBase(g);
-
-        _cachedTabsSignatureForStatic = signature;
+            DrawSegmentsBase(g);
+        }
+        _staticPixels = _staticLayer.LockBits(new Rectangle(0, 0, Width, Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppPArgb);
+        _staticTabs = _tabs.Select(tab => (tab.Kind, tab.Count)).ToArray();
     }
 
     /// <summary>静态层缓存签名：标签种类与计数，任一变化都要重绘标签文字。</summary>
-    private string BuildTabsSignature()
+    private bool StaticTabsMatch()
     {
-        if (_tabs.Count == 0)
-            return string.Empty;
-
-        var sb = new System.Text.StringBuilder(_tabs.Count * 12);
-        foreach (var tab in _tabs)
-            sb.Append((int)tab.Kind).Append(':').Append(tab.Count).Append(';');
-        return sb.ToString();
+        if (_staticTabs.Length != _tabs.Count) return false;
+        for (int i = 0; i < _tabs.Count; i++)
+            if (_staticTabs[i] != (_tabs[i].Kind, _tabs[i].Count)) return false;
+        return true;
     }
 
     private void RebuildTabs()
@@ -1050,8 +1068,7 @@ internal sealed class RadialMenuPopup : Form
             _tabs.Add(new TabSlot
             {
                 Kind = kind,
-                Label = GetTabLabel(kind),
-                Count = CountForTab(kind)
+                Label = GetTabLabel(kind)
             });
         }
 
@@ -1087,7 +1104,7 @@ internal sealed class RadialMenuPopup : Form
             TabKind.Urls => _configManager.Config.Entries.Count(e => e.Type == EntryType.Url),
             // +1：内置「今天日期」动态条目
             TabKind.Texts => _configManager.Config.Entries.Count(e => e.Type == EntryType.Text) + 1,
-            TabKind.ClipboardHistory => _clipboardHistory?.GetItems().Count ?? 0,
+            TabKind.ClipboardHistory => _clipboardHistory?.Count ?? 0,
             TabKind.RecentItems => WindowsRecentItemsService.GetItems().Count,
             _ => 0
         };
@@ -1113,7 +1130,6 @@ internal sealed class RadialMenuPopup : Form
         {
             _tabs[i].StartDeg = FanStartDeg + i * sweep;
             _tabs[i].SweepDeg = sweep;
-            _tabs[i].Count = CountForTab(_tabs[i].Kind);
         }
 
         RebuildGroupSlots();

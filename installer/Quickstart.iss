@@ -1,6 +1,6 @@
 #define MyAppName "Quickstart"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.28"
+  #define MyAppVersion "1.0.29"
 #endif
 #ifndef MyPublishDir
   #define MyPublishDir "..\\artifacts\\release\\v{#MyAppVersion}\\win-x64\\publish"

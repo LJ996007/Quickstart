@@ -7,144 +7,372 @@
 #:property RuntimeIdentifier=win-x64
 #:project ../Quickstart/Quickstart.csproj
 
-using System.Collections;
+using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using Quickstart.Core;
-using Quickstart.Models;
 using Quickstart.UI;
 
 static class MiddleClickChecks
 {
     const BindingFlags Flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-    static Type Type(string name) => typeof(MainPopup).Assembly.GetType("Quickstart.UI." + name)!;
-    static object? Call(object target, string name, params object?[] args) => target.GetType().GetMethod(name, Flags)!.Invoke(target, args);
-    static T Field<T>(object target, string name) => (T)target.GetType().GetField(name, Flags)!.GetValue(target)!;
-    static T Property<T>(object target, string name) => (T)target.GetType().GetProperty(name, Flags)!.GetValue(target)!;
-    static void Check(bool value, string message) { if (!value) throw new Exception(message); }
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    static extern IntPtr GetForegroundWindow();
+    static object? Call(object owner, string method, params object?[] args) => owner.GetType().GetMethod(method, Flags)!.Invoke(owner, args);
+    static T Field<T>(object owner, string name) => (T)owner.GetType().GetField(name, Flags)!.GetValue(owner)!;
+    static void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
+    [StructLayout(LayoutKind.Sequential)]
+    struct BoundsRect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32", EntryPoint = "SendMessageW")] static extern IntPtr SendDpi(IntPtr hwnd, int message, IntPtr wp, ref BoundsRect rect);
+    [DllImport("user32")] static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wp, IntPtr lp);
+    static async Task Until(Func<bool> condition, string failure)
+    {
+        var timer = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (timer.Elapsed.TotalSeconds > 12) throw new TimeoutException(failure);
+            await Task.Delay(30);
+        }
+    }
+
+    private static string CreateTestLauncher(string root, string name = "Quickstart应用启动回归", string? icon = null)
+    {
+        if (icon == null) Directory.CreateDirectory(Path.Combine(root, name));
+        var path = Path.Combine(root, name + ".lnk");
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
+        dynamic link = shell.CreateShortcut(path);
+        try
+        {
+            var exe = Environment.ProcessPath!;
+            var prefix = Path.GetFileName(exe).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase)
+                ? $"\"{typeof(MiddleClickChecks).Assembly.Location}\" " : "";
+            link.TargetPath = exe;
+            link.WorkingDirectory = Environment.CurrentDirectory;
+            link.Arguments = prefix + "--record-launch";
+            if (icon != null) link.IconLocation = icon + ",0";
+            link.WindowStyle = 7;
+            link.Save();
+        }
+        finally
+        {
+            Marshal.FinalReleaseComObject(link);
+            Marshal.FinalReleaseComObject(shell);
+        }
+        return path;
+    }
+
+    static async Task CheckShellAndDrag(FileSearchPopup host, string root)
+    {
+        var folder = Path.Combine(root, "shell-icons");
+        Directory.CreateDirectory(folder);
+        Directory.CreateDirectory(Path.Combine(folder, "目录"));
+        File.WriteAllText(Path.Combine(folder, "样例.txt"), "fixture");
+        foreach (var (name, icon) in new[] { ("A", SystemIcons.Error), ("B", SystemIcons.Information) })
+        {
+            var path = Path.Combine(folder, name + ".ico");
+            using (var stream = File.Create(path)) icon.Save(stream);
+            CreateTestLauncher(folder, name, path);
+        }
+        var start = Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms);
+        foreach (var name in new[] { "微信.lnk", "微信输入法.lnk", "企业微信.lnk" })
+        {
+            var installed = Directory.EnumerateFiles(start, name, SearchOption.AllDirectories).FirstOrDefault();
+            if (installed != null) File.Copy(installed, Path.Combine(folder, name), true);
+        }
+        var query = Field<TextBox>(host, "_query");
+        var grip = query.Parent!;
+        var area = Screen.FromControl(host).WorkingArea;
+        void Drag(int dx, int dy)
+        {
+            var before = host.Location;
+            static IntPtr XY(int x, int y) => (IntPtr)((x & 0xffff) | ((y & 0xffff) << 16));
+            var gripX = grip.Width - 12;
+            SendMessage(grip.Handle, 0x201, 1, XY(gripX, 14));
+            Check(grip.Capture, "Grip did not capture the drag");
+            SendMessage(grip.Handle, 0x200, 1, XY(gripX + dx, 14 + dy));
+            SendMessage(grip.Handle, 0x202, 0, XY(gripX, 14));
+            Check(!grip.Capture && host.Location != before && area.Contains(host.Bounds), "Drag or work-area clamp failed");
+        }
+        Drag(32, 15);
+        var anchor = host.Location;
+        await (Task)Call(host, "BrowseFolderAsync", folder)!;
+        Check(host.Location == anchor && query.FindForm() == host, "Expansion lost the dragged origin");
+        var list = Field<ListView>(host, "_results");
+        var cache = Field<Dictionary<string, Icon>>(Field<object>(host, "_shellIcons"), "_cache");
+        var rows = list.Items.Cast<ListViewItem>().Select(i => ((FileSearchResult)i.Tag!).FullPath).ToArray();
+        foreach (var row in list.Items.Cast<ListViewItem>())
+        {
+            row.EnsureVisible();
+            list.Refresh();
+            await Until(() => cache.ContainsKey(((FileSearchResult)row.Tag!).FullPath), "Missing icon: " + row.Text);
+        }
+        static string Hash(Icon icon)
+        {
+            using var image = icon.ToBitmap();
+            using var bytes = new MemoryStream();
+            image.Save(bytes, System.Drawing.Imaging.ImageFormat.Png);
+            return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.ToArray()));
+        }
+        Check(Hash(cache[Path.Combine(folder, "A.lnk")]) != Hash(cache[Path.Combine(folder, "B.lnk")]),
+            "Explicit .lnk icons did not override the identical executable target");
+        var appHashes = rows.Where(p => Path.GetFileName(p).Contains("微信") && p.EndsWith(".lnk")).Select(p => Hash(cache[p])).Distinct().Count();
+        if (rows.Any(p => Path.GetFileName(p) == "企业微信.lnk") && rows.Any(p => Path.GetFileName(p) == "微信.lnk"))
+            Check(appHashes >= 2, "Installed launchers have identical placeholder icons");
+        list.Items[0].EnsureVisible();
+        using (var shot = new Bitmap(host.Width, host.Height))
+        {
+            host.DrawToBitmap(shot, host.ClientRectangle);
+            shot.Save(Path.Combine(root, "shell-results.png"));
+        }
+        query.Focus();
+        query.Text = "微信";
+        await Until(() => list.Items.Count == rows.Count(p => Path.GetFileName(p).Contains("微信")) &&
+            list.Items.Cast<ListViewItem>().All(i => i.Text.Contains("微信")) &&
+            !Field<System.Windows.Forms.Timer>(host, "_debounce").Enabled, "Filter still pending");
+        using (var shot = new Bitmap(host.Width, host.Height))
+        {
+            host.DrawToBitmap(shot, host.ClientRectangle);
+            shot.Save(Path.Combine(root, "focused-search.png"));
+        }
+        query.Clear();
+        await Until(() => list.Items.Count == rows.Length, "Could not clear filter");
+        Drag(42, 25);
+        var expanded = host.Location;
+        var scratch = Path.Combine(root, "slow-icons");
+        Directory.CreateDirectory(scratch);
+        var fresh = Path.Combine(scratch, "切词-A.txt");
+        var other = Path.Combine(scratch, "切词-B.txt");
+        File.WriteAllText(fresh, "fixture");
+        File.WriteAllText(other, "fixture");
+        var loader = Field<Quickstart.Utils.AsyncIconLoader>(Field<object>(host, "_shellIcons"), "_loader");
+        using var release = new ManualResetEventSlim();
+        var resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        loader.Enqueue(() => { release.Wait(TimeSpan.FromSeconds(10)); resumed.TrySetResult(); });
+        try
+        {
+            await (Task)Call(host, "BrowseFolderAsync", scratch)!;
+            query.Text = "切词-A";
+            await Until(() => list.Items.Count == 1 && list.Items[0].Text == "切词-A.txt", "Slow icon blocked text");
+            list.Refresh();
+            query.Text = "切词-B";
+            await Until(() => list.Items.Count == 1 && list.Items[0].Text == "切词-B.txt", "Slow icon blocked replacement query");
+            list.Refresh();
+        }
+        finally { release.Set(); await resumed.Task; }
+        await Until(() => cache.ContainsKey(other), "Current row icon missing after query replacement");
+        Check(((FileSearchResult)list.Items[0].Tag!).FullPath == other, "Late icon changed result identity");
+        await (Task)Call(host, "GoBackAsync")!;
+        query.Text = "样例";
+        await Until(() => list.Items.Count == 1 && list.Items[0].Text == "样例.txt", "Wrong row after filtering");
+        query.SelectAll();
+        Check(query.SelectedText == "样例" && host.Location == expanded, "Filtering or text selection moved the window");
+        Drag(area.Right, area.Bottom);
+        var nativeDpi = host.DeviceDpi;
+        foreach (var dpi in new[] { 96, 144, 192, nativeDpi })
+        {
+            var bounds = host.Bounds;
+            var rect = new BoundsRect { Left = bounds.Left, Top = bounds.Top,
+                Right = bounds.Left + bounds.Width * dpi / host.DeviceDpi, Bottom = bounds.Top + bounds.Height * dpi / host.DeviceDpi };
+            SendDpi(host.Handle, 0x02E0, (IntPtr)(dpi | dpi << 16), ref rect);
+            Check(area.Contains(host.Bounds) && grip.ClientRectangle.Contains(query.Bounds),
+                $"DPI {dpi} clipped input or moved the window offscreen");
+        }
+        Console.WriteLine($"PASS shell icons for {rows.Length} paths, distinct installed launchers={appHashes}, explicit link icons, compact/expanded drag, clamping, filter and selection.");
+    }
+
+    // Run after scripts/check-office-preview.ps1 has created the local fixtures.
+    static async Task MeasurePreview(FileSearchPopup host)
+    {
+        var folder = Path.GetFullPath("artifacts/debug/checks/office-preview");
+        await (Task)Call(host, "BrowseFolderAsync", folder)!;
+        var list = Field<ListView>(host, "_results");
+        foreach (var name in new[] { "合同 中文.docx", "预览 测试.xlsx", "说明.md", "合同 中文.docx", "文字 PDF.pdf", "预览 测试.xlsx" })
+        {
+            await Until(() => list.Items.Cast<ListViewItem>().Any(i => i.Text == name), "Missing fixture " + name);
+            var row = list.Items.Cast<ListViewItem>().Single(i => i.Text == name);
+            row.Selected = row.Focused = true;
+            row.EnsureVisible();
+            var cell = row.Bounds;
+            var clock = Stopwatch.StartNew();
+            Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 10, cell.Top + cell.Height / 2, 0));
+            await Until(() => Field<Form?>(host, "_standalonePreview") is { Visible: true }, "Preview did not open");
+            var popup = Field<Form>(host, "_standalonePreview");
+            var pane = Field<OfficePreviewPane>(popup, "_pane");
+            var opened = clock.ElapsedMilliseconds;
+            await Until(() => Field<string?>(pane, "_path") == Path.Combine(folder, name) && !Field<Label>(pane, "_message").Visible,
+                "Document still loading: " + name);
+            Console.WriteLine($"PERF {name}: click-to-window={opened} ms, click-to-content={clock.ElapsedMilliseconds} ms");
+            Field<Button>(pane, "_back").PerformClick();
+        }
+        await Until(() => list.Items.Cast<ListViewItem>().Any(i => i.Text == "说明.md"), "Back did not restore the file list");
+        var cancelled = list.Items.Cast<ListViewItem>().Single(i => i.Text == "说明.md");
+        cancelled.Selected = cancelled.Focused = true;
+        cancelled.EnsureVisible();
+        var pos = new Point(cancelled.Bounds.Left + 10, cancelled.Bounds.Top + cancelled.Bounds.Height / 2);
+        var window = Field<Form>(host, "_standalonePreview");
+        var prepared = Field<OfficePreviewPane>(window, "_pane");
+        var reported = new List<string>();
+        var history = typeof(OfficePreviewPane).GetEvent("FilePreviewed", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Action<string> record = reported.Add;
+        history.GetAddMethod(true)!.Invoke(null, [record]);
+        try
+        {
+            Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, pos.X, pos.Y, 0));
+            await Until(() => Field<string?>(prepared, "_path") == Path.Combine(folder, cancelled.Text), "File did not prepare");
+            Call(list, "OnMouseDown", new MouseEventArgs(MouseButtons.Left, 2, pos.X, pos.Y, 0));
+            await Task.Delay(SystemInformation.DoubleClickTime + 100);
+            Check(host.Visible && !window.Visible && reported.Count == 0 && Field<string?>(prepared, "_path") == null,
+                "Second click left a preview open or added a hidden document to history");
+            Console.WriteLine("PASS second-click cancellation and hidden preview history");
+        }
+        finally { history.GetRemoveMethod(true)!.Invoke(null, [record]); }
+    }
 
     [STAThread]
     static void Main(string[] args)
     {
-        AppPaths.SetRootForTests(Path.GetFullPath("artifacts/debug/checks/middle-click/config"));
+        var root = Path.GetFullPath("artifacts/debug/checks/middle-click");
+        var receipt = Path.Combine(root, "launch-receipt.txt");
+        if (args.Contains("--record-launch"))
+        {
+            File.WriteAllText(receipt, "launched");
+            return;
+        }
+        AppPaths.SetRootForTests(Path.Combine(root, "config"));
+        Directory.CreateDirectory(root);
+        var appLink = args.Contains("--live") ? CreateTestLauncher(root) : null;
+        var file = Path.Combine(root, "Quickstart中键实时预览测试.md");
+        File.WriteAllText(file, "# Quickstart 搜索预览测试");
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+        Application.EnableVisualStyles();
         using var config = new ConfigManager();
-        config.Config.RememberLastView = false;
-        config.Config.Entries.Clear();
-        for (int i = 0; i < 30; i++)
-            config.Config.Entries.Add(new QuickEntry { Name = $"测试目录 {i + 1}", Type = EntryType.Folder, Path = AppPaths.Root });
+        config.Config.FileDialogNavigationEnabled = false;
         var launcher = new ProcessLauncher(config);
-        using var source = new Form { Text = "Middle-click test source", Width = 420, Height = 200 };
+        using var source = new Form { Text = "Quickstart search fixture" };
+        using var host = new FileSearchPopup(config, launcher, compact: true);
         using var classic = new MainPopup(config, launcher);
-        using var actions = (Form)Activator.CreateInstance(Type("AiActionPickerPopup"), config)!;
-        using var host = (Form)Activator.CreateInstance(Type("MiddleClickPopup"))!;
-        // On a non-input test desktop Windows does not publish foreground changes.
-        // Feed the real fixture HWNDs to the same handler used by the focus timer.
-        var isolatedFocus = args.Contains("--isolated-focus");
-        var showButton = new Button { Text = "中键面板", Dock = DockStyle.Top, Height = 45 };
-        showButton.Click += (_, _) => Call(host, "ShowPanels", classic, actions, new Point(500, 300), source.Handle);
-        source.Controls.Add(showButton);
-        string? receivedQuery = null; IntPtr receivedSource = IntPtr.Zero;
-        host.GetType().GetEvent("SearchRequested")!.AddEventHandler(host,
-            new Action<string, IntPtr>((q, s) => { receivedQuery = q; receivedSource = s; }));
+        using var actions = (Form)Activator.CreateInstance(typeof(MainPopup).Assembly.GetType("Quickstart.UI.AiActionPickerPopup")!, config)!;
         source.Shown += async (_, _) =>
         {
             try
             {
-                await Task.Delay(250); // let the source window complete its initial activation
-                if (args.Contains("--prewarm"))
+                await Task.Delay(250); // Let the source finish its first WinForms activation.
+                var point = new Point(500, 300);
+                Call(host, "ShowMiddleSearch", point, source.Handle);
+                var query = Field<TextBox>(host, "_query");
+                var list = Field<ListView>(host, "_results");
+                var split = Field<SplitContainer>(host, "_split");
+                var idle = host.Bounds;
+                Check(host.Visible && query.Focused && !list.Visible && !classic.Visible && !actions.Visible, "Initial focus/visibility");
+                Check(idle.Height <= 48 * host.DeviceDpi / 96 && split.Panel2.Controls.Count == 0, $"Initial window contains extra UI: size={idle.Size}, dpi={host.DeviceDpi}");
+                void Snapshot(string name)
                 {
-                    var warm = System.Diagnostics.Stopwatch.StartNew();
-                    var foreground = GetForegroundWindow();
-                    Call(host, "Prewarm", classic, actions, new Point(500, 300));
-                    Console.WriteLine($"TIMING hidden prewarm: {warm.Elapsed.TotalMilliseconds:F1} ms");
-                    Check(!host.Visible && !classic.Visible && !actions.Visible, "Prewarm must stay hidden");
-                    Check(GetForegroundWindow() == foreground, $"Prewarm changed foreground from {foreground} to {GetForegroundWindow()} (source={source.Handle}, bar={host.Handle}, main={classic.Handle}, actions={actions.Handle})");
+                    using var image = new Bitmap(host.Width, host.Height);
+                    host.DrawToBitmap(image, host.ClientRectangle);
+                    image.Save(Path.Combine(root, name + ".png"));
                 }
-                var showNumber = 0;
-                void Show(Form panel)
+                if (args.Contains("--preview-latency"))
                 {
-                    var clock = System.Diagnostics.Stopwatch.StartNew();
-                    Call(host, "ShowPanels", panel, actions, new Point(500, 300), source.Handle);
-                    Console.WriteLine($"TIMING show {++showNumber}: {clock.Elapsed.TotalMilliseconds:F1} ms");
-                    if (isolatedFocus) Field<System.Windows.Forms.Timer>(host, "_focusTimer").Stop();
+                    await MeasurePreview(host);
+                    return;
                 }
-                void AssertLayout(Form panel)
+                if (args.Contains("--shell"))
                 {
-                    var recent = Field<Button>(host, "_recent");
-                    var query = Field<TextBox>(host, "_query");
-                    var hint = Field<Label>(host, "_search");
-                    Check(recent.Parent!.ClientRectangle.Contains(recent.Bounds) && query.Right <= recent.Left && recent.Right <= hint.Left,
-                        "Recent folders button overlaps search input or hint");
-                    Check(host.Visible && panel.Visible && actions.Visible,
-                        $"Group visibility: bar={host.Visible}, list={panel.Visible}, actions={actions.Visible}; foreground={GetForegroundWindow()}, source={source.Handle}, bar={host.Handle}");
-                    var area = Screen.FromControl(host).WorkingArea;
-                    foreach (var bounds in new[] { host.Bounds, panel.Bounds, actions.Bounds })
-                        Check(area.Contains(bounds), "Group extends outside screen");
-                    Check(!panel.Bounds.IntersectsWith(actions.Bounds), $"Panels overlap: {actions.Bounds} {panel.Bounds} bar {host.Bounds}");
-                    Check(host.Bottom <= Math.Min(panel.Top, actions.Top), "Search bar must sit above both panels");
-                    Check(host.Height < panel.Height && host.Height < actions.Height, "Search bar must be a separate slim bar");
-                    Check(actions.Right <= panel.Left, "Actions must open left of quick launch, matching the gestures");
-                    Check(actions.Top == panel.Top && actions.Height == panel.Height, "Both columns must share top edge and height");
-                    Check(host.Left == actions.Left && host.Right == panel.Right, "Search bar must span both columns");
-                    Check(Property<IntPtr>(panel, "SourceWindow") == source.Handle, "Original target window lost");
+                    Snapshot("bar");
+                    await CheckShellAndDrag(host, root);
+                    return;
                 }
-                foreach (var panel in new Form[] { classic }) // middle-click always uses the list
+                if (args.Contains("--capture")) Snapshot("bar");
+                SendMessage(query.Handle, 0x010D, 0, 0);
+                query.Text = "wei";
+                await Task.Delay(220);
+                Check(!list.Visible && !Field<System.Windows.Forms.Timer>(host, "_debounce").Enabled, "IME queried preedit");
+                query.Text = "微信";
+                SendMessage(query.Handle, 0x010E, 0, 0);
+                Check(list.Visible && list.FindForm() == query.FindForm() && host.Location == idle.Location, "Results moved or detached from input");
+                if (args.Contains("--live"))
                 {
-                    Show(panel);
-                    await Task.Delay(200);
-                    AssertLayout(panel);
-                    Check(Field<TextBox>(host, "_query").Focused, "Search field must initially have focus");
-                    foreach (var target in new[] { panel, actions, host })
-                    {
-                        target.Activate(); await Task.Delay(220);
-                        if (isolatedFocus) Call(host, "CheckFocus", target.Handle);
-                        AssertLayout(panel);
-                    }
-                    var offset = panel.Location - new Size(host.Location);
-                    host.Location += new Size(12, 8);
-                    Check(panel.Location - new Size(host.Location) == offset, "Dragging host detached child");
-                    Field<TextBox>(host, "_query").Text = "  合同 ext:docx  ";
-                    Call(host, "SubmitSearch");
-                    Check(receivedQuery == "合同 ext:docx" && receivedSource == source.Handle, "Search text or original source lost");
-                    Check(!host.Visible && !panel.Visible && !actions.Visible, "Search must dismiss entire group");
-                    Check(panel.Owner == null && actions.Owner == null, "Standalone ownership not restored");
-                    Show(panel);
-                    var items = Field<IEnumerable>(actions, "_items").Cast<object>().ToArray();
-                    Check(items.Length > 0, "Complete action list missing");
-                    var selection = Property<object>(items[0], "Selection");
-                    Call(actions, "RaiseActionSelected", selection, actions.Location);
-                    Check(!host.Visible && !panel.Visible && !actions.Visible, "Executing action left other panels open");
-                    Show(panel);
-                    Call(panel, "ProcessCmdKey", new Message(), Keys.Escape);
-                    Check(!host.Visible && !actions.Visible, "Child Escape must dismiss group");
-                    Show(panel);
-                    source.Activate(); await Task.Delay(350);
-                    if (isolatedFocus) Call(host, "CheckFocus", source.Handle);
-                    Check(!host.Visible && !panel.Visible && !actions.Visible, "External click must dismiss group");
-                    var list = Field<ListView>(classic, "_listView");
-                    config.Config.Entries[0].Name = "已更新目录";
-                    Show(panel);
-                    Check(list.Items.Cast<ListViewItem>().Any(i => i.Text == "已更新目录"), "Cached list must reflect config edits");
-                    Call(host, "HidePanels");
-                    classic.ShowAtGesturePoint(new Point(500, 300), source.Handle);
-                    Check(!Property<bool>(classic, "InMiddleClickLayout"), "Right swipe must restore standalone layout");
-                    classic.Hide();
-                    Show(panel);
-                    AssertLayout(panel);
-                    Call(host, "HidePanels");
-                    Console.WriteLine($"PASS {panel.GetType().Name}: layout, focus, source, movement, search, action, Escape, external dismissal (foreground handles: {(isolatedFocus ? "fixture" : "system")})");
+                    await Until(() => Field<FileSearchPage?>(host, "_page") != null, "Everything did not complete: " + Field<Label>(host, "_status").Text);
+                    Check(list.Items.Count > 0 && list.Items[0].Text.Equals("微信.lnk", StringComparison.OrdinalIgnoreCase), "WeChat launcher must be first");
+                    var path = ((FileSearchResult)list.Items[0].Tag!).FullPath;
+                    var resolve = typeof(FileSearchPopup).Assembly.GetType("Quickstart.Core.WindowsRecentFolders")!.GetMethod("ReadShortcutTarget", BindingFlags.Static | BindingFlags.NonPublic, [typeof(string)])!;
+                    var target = (string)resolve.Invoke(null, [path])!;
+                    Check(File.Exists(target) && Path.GetExtension(target).Equals(".exe", StringComparison.OrdinalIgnoreCase), "WeChat shortcut target missing");
+                    Console.WriteLine($"PASS live Everything: first {Path.GetFileName(path)} -> {Path.GetFileName(target)}.");
+                    Check(list.Items.Count >= 2, "Too few rows to exercise keyboard selection");
+                    Call(query, "OnKeyDown", new KeyEventArgs(Keys.Down));
+                    SendMessage(list.Handle, 0x0100, (IntPtr)Keys.Down, 0);
+                    Check(list.Focused && list.SelectedIndices.Count == 1 && list.SelectedIndices[0] == 1,
+                        "Down must move from the input into the results and select the next row");
+                    query.Focus();
+
                 }
-                if (args.Contains("--interactive"))
+                query.Text = "Quickstart";
+                await Task.Delay(160);
+                query.Text = "Quickstart中键实时预览测试";
+                if (args.Contains("--live"))
+                    await Until(() => list.Items.Cast<ListViewItem>().Any(i => ((FileSearchResult)i.Tag!).FullPath == file)
+                        && list.Items.Cast<ListViewItem>().All(i => i.Text.Contains(query.Text, StringComparison.OrdinalIgnoreCase)),
+                        "Latest query did not win");
+                else
                 {
-                    host.ShowInTaskbar = true;
-                    Show(classic);
-                    Console.WriteLine("READY: interactive panel (close source window to exit)");
+                    await (Task)Call(host, "BrowseFolderAsync", root)!;
+                    query.Text = "Quickstart中键实时预览测试";
+                    await Until(() => list.Items.Count == 1, "Folder live search failed");
                 }
-                else source.Close();
+                var row = list.Items.Cast<ListViewItem>().Single(i => ((FileSearchResult)i.Tag!).FullPath == file);
+                row.Selected = row.Focused = true;
+                row.EnsureVisible();
+                var cell = row.Bounds;
+                Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 12, cell.Top + cell.Height / 2, 0));
+                await Until(() => !host.Visible && Field<Form?>(host, "_standalonePreview") is { Visible: true }, "Single click did not open independent preview");
+                var preview = Field<Form>(host, "_standalonePreview");
+                var pane = Field<OfficePreviewPane>(preview, "_pane");
+                await Until(() => Field<bool>(pane, "_ready"), "Document did not render");
+                Field<Button>(pane, "_back").PerformClick();
+                await Until(() => host.Visible && list.SelectedItems.Count == 1, "Back did not restore selection");
+                Check(query.Text == "Quickstart中键实时预览测试" && ((FileSearchResult)list.SelectedItems[0].Tag!).FullPath == file, "Lost preview origin");
+                Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 12, cell.Top + cell.Height / 2, 0));
+                await Until(() => preview.Visible, "Could not preview twice");
+                Field<Button>(pane, "_close").PerformClick();
+                await Until(() => host.Visible && list.SelectedItems.Count == 1, "Close lost search");
+                if (args.Contains("--live"))
+                {
+                    query.Text = Path.GetFileNameWithoutExtension(appLink);
+                    await Until(() => list.Items.Count >= 2 && list.Items[0].Tag is FileSearchResult first &&
+                        first.FullPath == appLink && list.Items.Cast<ListViewItem>().Any(i => ((FileSearchResult)i.Tag!).IsFolder),
+                        "Indexed test launcher must rank ahead of its namesake folder");
+                    File.WriteAllText(receipt, "waiting");
+                    query.Focus();
+                    Call(host, "ProcessCmdKey", new Message(), Keys.Enter);
+                    await Until(() => File.ReadAllText(receipt) == "launched", "Enter did not launch the shortcut target");
+                    Console.WriteLine("PASS Enter started the indexed test application via its .lnk.");
+                    Call(host, "ShowMiddleSearch", point, source.Handle);
+                    query.Text = "folder: Quickstart";
+                    await Until(() => list.Items.Count > 0 && list.Items[0].Tag is FileSearchResult { IsFolder: true }, "Folder query");
+                    var folder = ((FileSearchResult)list.Items[0].Tag!).FullPath;
+                    query.Focus();
+                    Call(host, "ProcessCmdKey", new Message(), Keys.Enter);
+                    await Until(() => Field<string?>(host, "_folder") == folder, "Enter did not open selected directory");
+                    Call(host, "ProcessCmdKey", new Message(), Keys.Alt | Keys.Left);
+                    await Until(() => query.Text == "folder: Quickstart" && Field<string?>(host, "_folder") == null, "Directory back");
+                }
+                Call(host, "ShowMiddleSearch", point, source.Handle);
+                Check(!list.Visible && query.Text.Length == 0, "New invocation retained old rows");
+                Call(host, "ProcessCmdKey", new Message(), Keys.Escape);
+                classic.ShowAtGesturePoint(point, source.Handle);
+                Check(classic.Visible && !host.Visible && !actions.Visible, "Right gesture");
+                classic.Hide();
+                Call(actions, "ShowAtGesturePoint", point);
+                Check(actions.Visible && !host.Visible && !classic.Visible, "Left gesture");
+                Console.WriteLine("PASS compact entry, IME commit, live list, preview/back/close, keyboard and standalone gestures.");
             }
-            catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; source.Close(); }
+            catch (Exception ex)
+            {
+                var rows = Field<ListView>(host, "_results");
+                Console.Error.WriteLine($"visible={host.Visible}, query={Field<TextBox>(host, "_query").Text}, rows={rows.Items.Count}, selected={rows.SelectedItems.Count}, status={Field<Label>(host, "_status").Text}, preview={Field<Form?>(host, "_standalonePreview")?.Visible}");
+                Console.Error.WriteLine(ex);
+                Environment.ExitCode = 1;
+            }
+            finally { source.Close(); }
         };
         Application.Run(source);
     }

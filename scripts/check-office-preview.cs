@@ -13,6 +13,8 @@ static class PreviewChecks
     const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    static extern int GetWindowLong(IntPtr hwnd, int index);
     static T Field<T>(object owner, string name) => (T)owner.GetType().GetField(name, Private)!.GetValue(owner)!;
     static void Check(bool value, string message) { if (!value) throw new Exception(message); }
     static void CheckCompactHeader(OfficePreviewPane pane)
@@ -63,6 +65,8 @@ static class PreviewChecks
         void ShowFile(string path) => type.GetMethod("ShowFile")!.Invoke(window, [path, owner.Bounds]);
         ShowFile(docx);
         await Until(() => Field<bool>(pane, "_ready"), "Standalone DOCX did not render");
+        Check((GetWindowLong(window.Handle, -16) & 0x00040000) == 0 && window.ClientSize == window.Size,
+            "Windows can still draw a native sizing frame over the preview");
         var web = Field<WebView2>(pane, "_web");
         const string widths = "(()=>{const p=document.querySelector('section.docx'), c=document.querySelector('#content');return c.scrollWidth<=c.clientWidth+1&&p.getBoundingClientRect().right<=c.clientWidth+1})()";
         await UntilJs(web, widths, "DOCX overflows at its default width");
@@ -93,7 +97,12 @@ static class PreviewChecks
             && !Clipboard.ContainsText(TextDataFormat.Html), "Floating copy did not write plain DOCX text");
         var manualSize = window.Size;
         ShowFile(Path.Combine(root, "预览 测试.xlsx"));
+        await Field<Task>(pane, "_previewTask");
+        var loading = Field<Label>(pane, "_message");
+        Check(Field<bool>(pane, "_ready") || (loading.Visible && loading.Parent!.Controls.GetChildIndex(loading) == 0),
+            "The previous document was exposed while the new workbook was loading");
         await Until(() => Field<bool>(pane, "_ready"), "Standalone XLSX did not render");
+        Check(!loading.Visible, "Loading message still covers the rendered workbook");
         Check(window.Size == manualSize, "Opening another file lost the manual size");
         using var point = JsonDocument.Parse(await Js(web, """
             (()=>{const grid=document.querySelector('.x-spreadsheet-overlayer');
@@ -110,7 +119,11 @@ static class PreviewChecks
         await Js(web, "document.querySelector('#selection-copy').click()");
         await Until(() => Clipboard.GetText() == "中文测试", "Floating copy did not write plain cell text");
         ShowFile(Path.Combine(root, "文字 PDF.pdf"));
-        await Until(() => web.Source?.Fragment == "#view=FitH", "Standalone PDF did not use fit-to-width");
+        await Until(() => web.Source?.Fragment == "#view=FitH" && !loading.Visible, "Standalone PDF did not display at fit-to-width");
+        window.Hide();
+        ShowFile(docx);
+        await Until(() => Field<bool>(pane, "_ready") && !loading.Visible, "DOCX did not display after reopening");
+        await UntilJs(web, widths, "Reopened DOCX does not fit the viewport");
         Console.WriteLine("PASS standalone preview: narrow viewport fit, compact header, manual size retention, DOCX/XLSX floating plain-text copy and PDF fit-to-width.");
     }
 
@@ -175,6 +188,12 @@ static class PreviewChecks
         var result = 0;
         void Click(string name)
         {
+            if (!browser.Visible)
+            {
+                var previous = Field<Form>(browser, "_previewPopup");
+                Field<Button>(Field<OfficePreviewPane>(previous, "_pane"), "_back").PerformClick();
+            }
+            Check(browser.Visible, "Return to the directory before selecting another row");
             var row = list.Items.Cast<ListViewItem>().Single(item => item.Text == name);
             var bounds = row.SubItems[0].Bounds;
             type.GetMethod("OnResultClick", Private)!.Invoke(browser, [list,
@@ -192,7 +211,7 @@ static class PreviewChecks
                     var previousCount = displayed.Count;
                     var clock = Stopwatch.StartNew();
                     Click(name);
-                    await Until(() => Field<Form?>(browser, "_previewPopup") is { Visible: true } f &&
+                    await Until(() => !browser.Visible && Field<Form?>(browser, "_previewPopup") is { Visible: true } f &&
                         Field<string?>(Field<OfficePreviewPane>(f, "_pane"), "_path") == Path.Combine(folder, name), "Wrong file selected");
                     var shown = clock.ElapsedMilliseconds;
                     var pane = Field<OfficePreviewPane>(Field<Form>(browser, "_previewPopup"), "_pane");
@@ -206,10 +225,11 @@ static class PreviewChecks
                 var preview = Field<OfficePreviewPane>(window, "_pane");
                 var count = displayed.Count;
                 Click(word);
+                type.GetMethod("FlushPreview", Private)!.Invoke(browser, null);
                 var first = preview.PreviewAsync(Path.Combine(folder, word));
                 Check(ReferenceEquals(first, preview.PreviewAsync(Path.Combine(folder, word))), "Duplicate input restarted a pending read");
                 Click(excel);
-                await Until(() => Field<bool>(preview, "_ready") && Field<OfficePreviewDocument>(preview, "_document").Kind == "xlsx",
+                await Until(() => window.Visible && Field<bool>(preview, "_ready") && Field<OfficePreviewDocument>(preview, "_document").Kind == "xlsx",
                     "A stale selection replaced the last document");
                 var web = Field<WebView2>(preview, "_web");
                 await Js(web, "window.chrome.webview.postMessage({type:'ready',token:new URLSearchParams(location.search).get('token'),text:''})");

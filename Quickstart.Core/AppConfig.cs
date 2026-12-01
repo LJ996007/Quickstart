@@ -62,6 +62,8 @@ public sealed class AppConfig
     public bool StartWithWindows { get; set; }
     public bool ShellMenuEnabled { get; set; }
     public string HotKey { get; set; } = string.Empty;
+    public const string DoubleCtrl = "双击 Ctrl";
+    public string SearchBarHotKey { get; set; } = DoubleCtrl;
     public const string DefaultFileSearchHotKey = "Ctrl+Alt+Space";
     public string FileSearchHotKey { get; set; } = DefaultFileSearchHotKey;
     public bool FileDialogNavigationEnabled { get; set; } = true;

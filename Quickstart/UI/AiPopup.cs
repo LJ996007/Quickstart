@@ -215,8 +215,8 @@ public sealed class AiPopup : Form
 
     private void ShowInternal(Point screenPt, IntPtr captureSourceWindow, AiActionSelection? selectedAction, bool autoRun)
     {
-        RefreshSelectors();
-        ApplyActionSelection(selectedAction);
+        if (selectedAction == null) RefreshSelectors();
+        else ApplyActionSelection(selectedAction);
         PreparePendingCapture();
 
         var screen = Screen.FromPoint(screenPt);
@@ -224,7 +224,6 @@ public sealed class AiPopup : Form
         // 先搬屏再算尺寸：窗口 DPI 由所在显示器决定，跨屏（尤其缩放不同）呼出时必须先落屏。
         UiScaleHelper.MoveIntoWorkingArea(this, screen);
         ApplyScaledMetrics();
-        EnsurePopupSizeForScreen(screen);
         var workingArea = screen.WorkingArea;
         var margin = UiScaleHelper.Scale(this, 8);
         var x = Math.Max(workingArea.Left + margin, Math.Min(screenPt.X - Width + margin, workingArea.Right - Width - margin));
@@ -475,8 +474,9 @@ public sealed class AiPopup : Form
         if (selection == null)
             return;
 
-        _modeBox.SelectedIndex = selection.IsSkill ? 1 : 0;
-        RefreshActions();
+        var mode = selection.IsSkill ? 1 : 0;
+        if (_modeBox.SelectedIndex == mode) RefreshActions();
+        else _modeBox.SelectedIndex = mode; // SelectedIndexChanged refreshes the actions.
 
         for (var i = 0; i < _actionBox.Items.Count; i++)
         {
@@ -497,24 +497,31 @@ public sealed class AiPopup : Form
 
     private void SetResultMarkdown(string markdown)
     {
+        if (_resultMarkdown == markdown && _resultBox.TextLength > 0) return;
         _resultMarkdown = markdown;
         RenderMarkdownToResultBox(markdown);
     }
 
     private void RenderMarkdownToResultBox(string markdown)
     {
-        _resultBox.SuspendLayout();
-        _resultBox.Clear();
-
-        if (string.IsNullOrWhiteSpace(markdown))
+        // Compose a single RTF document so RichEdit lays out and paints the result once.
+        var rtf = new System.Text.StringBuilder(@"{\rtf1\ansi\uc1{\fonttbl{\f0 Microsoft YaHei UI;}{\f1 Consolas;}}{\colortbl;\red32\green33\blue36;\red31\green41\blue55;\red75\green85\blue99;\red35\green35\blue35;\red245\green246\blue248;\red138\green143\blue152;}");
+        void Line(string text, string format)
         {
-            AppendResultLine("AI 输出会显示在这里。", Color.FromArgb(138, 143, 152), italic: true);
-            _resultBox.SelectionStart = 0;
-            _resultBox.ResumeLayout();
-            return;
+            rtf.Append('{').Append(format).Append(' ');
+            foreach (char ch in text)
+            {
+                if (ch is '\\' or '{' or '}') rtf.Append('\\').Append(ch);
+                else if (ch == '\t') rtf.Append(@"\tab ");
+                else if (ch is >= ' ' and <= '~') rtf.Append(ch);
+                else rtf.Append(@"\u").Append(unchecked((short)ch)).Append('?');
+            }
+            rtf.Append(@"\par}");
         }
 
-        var lines = markdown.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+        if (string.IsNullOrWhiteSpace(markdown))
+            Line("AI 输出会显示在这里。", @"\f0\fs19\cf6\i");
+        var lines = string.IsNullOrWhiteSpace(markdown) ? Array.Empty<string>() : markdown.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         var inCode = false;
         foreach (var rawLine in lines)
         {
@@ -528,51 +535,28 @@ public sealed class AiPopup : Form
 
             if (inCode)
             {
-                AppendResultLine(line, Color.FromArgb(35, 35, 35), mono: true, backColor: Color.FromArgb(245, 246, 248));
+                Line(line, @"\f1\fs19\cf4\highlight5");
                 continue;
             }
 
             if (trimmed.StartsWith("### ", StringComparison.Ordinal))
-                AppendResultLine(trimmed[4..].Trim(), Color.FromArgb(31, 41, 55), bold: true, fontSize: 11f);
+                Line(trimmed[4..].Trim(), @"\f0\fs22\cf2\b");
             else if (trimmed.StartsWith("## ", StringComparison.Ordinal))
-                AppendResultLine(trimmed[3..].Trim(), Color.FromArgb(31, 41, 55), bold: true, fontSize: 12f);
+                Line(trimmed[3..].Trim(), @"\f0\fs24\cf2\b");
             else if (trimmed.StartsWith("# ", StringComparison.Ordinal))
-                AppendResultLine(trimmed[2..].Trim(), Color.FromArgb(31, 41, 55), bold: true, fontSize: 13f);
+                Line(trimmed[2..].Trim(), @"\f0\fs26\cf2\b");
             else if (trimmed.StartsWith("> ", StringComparison.Ordinal))
-                AppendResultLine("│ " + StripInlineMarkdown(trimmed[2..].Trim()), Color.FromArgb(75, 85, 99));
+                Line("│ " + StripInlineMarkdown(trimmed[2..].Trim()), @"\f0\fs19\cf3");
             else if (trimmed.StartsWith("- ", StringComparison.Ordinal) || trimmed.StartsWith("* ", StringComparison.Ordinal))
-                AppendResultLine("• " + StripInlineMarkdown(trimmed[2..].Trim()), Color.FromArgb(32, 33, 36));
+                Line("• " + StripInlineMarkdown(trimmed[2..].Trim()), @"\f0\fs19\cf1");
             else if (TryParseOrderedList(trimmed, out var orderedText))
-                AppendResultLine(orderedText, Color.FromArgb(32, 33, 36));
+                Line(orderedText, @"\f0\fs19\cf1");
             else
-                AppendResultLine(StripInlineMarkdown(line), Color.FromArgb(32, 33, 36));
+                Line(StripInlineMarkdown(line), @"\f0\fs19\cf1");
         }
 
-        _resultBox.SelectionStart = 0;
-        _resultBox.SelectionLength = 0;
-        _resultBox.ResumeLayout();
-    }
-
-    private void AppendResultLine(
-        string text,
-        Color color,
-        bool bold = false,
-        bool italic = false,
-        bool mono = false,
-        float fontSize = 9.5f,
-        Color? backColor = null)
-    {
-        var style = FontStyle.Regular;
-        if (bold) style |= FontStyle.Bold;
-        if (italic) style |= FontStyle.Italic;
-
-        _resultBox.SelectionStart = _resultBox.TextLength;
-        _resultBox.SelectionLength = 0;
-        _resultBox.SelectionColor = color;
-        _resultBox.SelectionBackColor = backColor ?? _resultBox.BackColor;
-        _resultBox.SelectionFont = new Font(mono ? "Consolas" : "Microsoft YaHei UI", fontSize, style);
-        _resultBox.AppendText(text + Environment.NewLine);
-        _resultBox.SelectionBackColor = _resultBox.BackColor;
+        _resultBox.Rtf = rtf.Append('}').ToString();
+        _resultBox.Select(0, 0);
     }
 
     private static bool TryParseOrderedList(string text, out string orderedText)

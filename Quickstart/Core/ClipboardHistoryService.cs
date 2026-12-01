@@ -64,6 +64,11 @@ public sealed class ClipboardHistoryService : IDisposable
         OnClipboardChanged();
     }
 
+    internal int Count
+    {
+        get { lock (_lock) return _items.Count; }
+    }
+
     public IReadOnlyList<ClipboardHistoryItem> GetItems()
     {
         lock (_lock)

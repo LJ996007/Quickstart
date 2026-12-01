@@ -88,7 +88,7 @@ public static class FormStyler
         oldRegion?.Dispose();
     }
 
-    private static GraphicsPath CreateRoundedPath(Rectangle rect, int radius)
+    internal static GraphicsPath CreateRoundedPath(Rectangle rect, int radius)
     {
         int diameter = radius * 2;
         var path = new GraphicsPath();
@@ -100,7 +100,7 @@ public static class FormStyler
         return path;
     }
 
-    private static bool TryApplySystemRoundedCorners(IntPtr handle)
+    internal static bool TryApplySystemRoundedCorners(IntPtr handle)
     {
         if (handle == IntPtr.Zero || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
             return false;

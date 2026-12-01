@@ -45,7 +45,7 @@ internal static class PopupMotion
         private readonly Point _start;
         private readonly Point _target;
         private readonly Stopwatch _clock = new();
-        private readonly System.Windows.Forms.Timer _timer = new() { Interval = 10 };
+        private readonly System.Windows.Forms.Timer _timer = new() { Interval = 16 };
         private Point _lastSet;
 
         public SlideState(Form form, Point start, Point target)
@@ -91,8 +91,11 @@ internal static class PopupMotion
             var t = Math.Min(1d, _clock.Elapsed.TotalMilliseconds / DurationMs);
             var eased = 1d - Math.Pow(1d - t, 3);
             var x = (int)Math.Round(_start.X + (_target.X - _start.X) * eased);
-            _lastSet = new Point(x, _target.Y);
-            _form.Location = _lastSet;
+            if (x != _lastSet.X)
+            {
+                _lastSet = new Point(x, _target.Y);
+                _form.Location = _lastSet;
+            }
 
             if (t >= 1d)
                 Stop();

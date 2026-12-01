@@ -1,7 +1,62 @@
 namespace Quickstart.UI;
 
 using System.Drawing.Drawing2D;
+using System.Runtime.InteropServices;
 using Quickstart.Utils;
+
+internal sealed class SearchQueryBox : TextBox
+{
+    internal bool Composing { get; private set; }
+    internal event EventHandler? CompositionChanged;
+
+    [System.ComponentModel.DefaultValue(false)]
+    internal bool ShowFocusedPlaceholder { get; set; }
+
+    private string _cueText = "";
+    [System.ComponentModel.DefaultValue("")]
+    internal string CueText
+    {
+        get => _cueText;
+        set
+        {
+            if (_cueText == value) return;
+            _cueText = value;
+            ApplyCue();
+        }
+    }
+
+    private void ApplyCue()
+    {
+        // The native EDIT owns the background, text, caret and cue in one paint.
+        // TextBox.PlaceholderText would paint an additional managed cue when unfocused.
+        if (IsHandleCreated)
+            SendMessage(Handle, 0x1501, ShowFocusedPlaceholder ? 1 : 0, _cueText);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        ApplyCue();
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, string text);
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x010D) // WM_IME_STARTCOMPOSITION
+        {
+            Composing = true;
+            CompositionChanged?.Invoke(this, EventArgs.Empty);
+        }
+        base.WndProc(ref m);
+        if (m.Msg == 0x010E && Composing) // WM_IME_ENDCOMPOSITION
+        {
+            Composing = false;
+            CompositionChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+}
 
 /// <summary>Centers a native, accessible text input inside a flat field.</summary>
 internal sealed class FileSearchField : Panel
@@ -9,10 +64,15 @@ internal sealed class FileSearchField : Panel
     private readonly TextBox _input;
     private readonly bool _search;
 
-    public FileSearchField(TextBox input, bool search)
+    private readonly bool _grip;
+
+    public FileSearchField(TextBox input, bool search, bool dragGrip = false)
     {
         _input = input;
         _search = search;
+        _grip = dragGrip;
+        if (_grip) Cursor = Cursors.SizeAll;
+        input.Cursor = Cursors.IBeam;
         DoubleBuffered = true;
         Dock = DockStyle.Fill;
         Margin = Padding.Empty;
@@ -25,7 +85,7 @@ internal sealed class FileSearchField : Panel
         input.GotFocus += (_, _) => Invalidate();
         input.LostFocus += (_, _) => Invalidate();
         Controls.Add(input);
-        MouseDown += (_, _) => input.Focus();
+        if (!_grip) MouseDown += (_, _) => input.Focus();
     }
 
     protected override void OnLayout(LayoutEventArgs e)
@@ -33,7 +93,7 @@ internal sealed class FileSearchField : Panel
         base.OnLayout(e);
         var scale = DeviceDpi / 96f;
         var left = (int)Math.Round((_search ? 36 : 12) * scale);
-        var right = (int)Math.Round(12 * scale);
+        var right = (int)Math.Round((_grip ? 32 : 12) * scale);
         _input.SetBounds(left, Math.Max(0, (Height - _input.PreferredHeight) / 2),
             Math.Max(0, Width - left - right), _input.PreferredHeight);
     }
@@ -41,12 +101,22 @@ internal sealed class FileSearchField : Panel
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
-        using var border = new Pen(_input.Focused ? UiTheme.Accent : UiTheme.BorderSubtle);
-        e.Graphics.DrawRectangle(border, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
+        if (!_grip)
+        {
+            using var border = new Pen(_input.Focused ? UiTheme.Accent : UiTheme.BorderSubtle);
+            e.Graphics.DrawRectangle(border, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
+        }
         if (!_search) return;
         var scale = DeviceDpi / 96f;
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         using var pen = new Pen(UiTheme.TextSecondary, 1.5f * scale);
+        if (_grip)
+        {
+            using var dot = new SolidBrush(UiTheme.TextMuted);
+            for (var row = -1; row <= 1; row++)
+                for (var col = 0; col < 2; col++)
+                    e.Graphics.FillEllipse(dot, Width - (19 - col * 4) * scale, Height / 2f + (row * 4 - 1) * scale, 2 * scale, 2 * scale);
+        }
         var x = 12 * scale;
         var y = Height / 2f - 6 * scale;
         e.Graphics.DrawEllipse(pen, x, y, 10 * scale, 10 * scale);

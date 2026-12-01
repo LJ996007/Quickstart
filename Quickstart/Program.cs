@@ -84,7 +84,7 @@ static class Program
         FileSearchPopup? fileSearchPopup = null;
         using var dialogQuickBar = new DialogQuickBarController(configManager);
         launcher.DialogTargetResolver = dialogQuickBar.ResolveAsync;
-        MiddleClickPopup? middleClickPopup = null;
+        FileSearchPopup? middleClickPopup = null;
         IntPtr leftGestureSourceWindow = IntPtr.Zero;
         CancellationTokenSource? everythingSearchCts = null;
         CancellationTokenSource? everythingGestureSearchCts = null;
@@ -96,6 +96,8 @@ static class Program
         using var recentDocuments = new RecentDocumentRecorder(uiDispatcher);
         OfficePreviewPane.FilePreviewed += recentDocuments.Record;
         var mouseHook = new GlobalMouseHook();
+        using var doubleCtrl = new DoubleCtrlGesture();
+        using var searchBarHotKey = new GlobalHotKey();
         using var globalHotKey = new GlobalHotKey();
         using var fileSearchHotKey = new GlobalHotKey();
         using var clipboardHistory = new ClipboardHistoryService(configManager);
@@ -121,12 +123,12 @@ static class Program
 
             if (aiActionPicker is { IsDisposed: false })
                 aiActionPicker.HandleDisplayEnvironmentChanged();
-            middleClickPopup?.HandleDisplayEnvironmentChanged();
+            middleClickPopup?.FitMiddleSearch();
 
             // 正在显示的对话框（设置等）可能因分辨率变小落到屏幕外，夹回可见工作区。
             foreach (Form form in Application.OpenForms)
             {
-                if (form is MainPopup or RadialMenuPopup or RadialFolderBrowserPopup or AiPopup or AiActionPickerPopup or MiddleClickPopup or RegionCaptureOverlay)
+                if (form is MainPopup or RadialMenuPopup or RadialFolderBrowserPopup or AiPopup or AiActionPickerPopup or RegionCaptureOverlay)
                     continue;
                 if (form is { IsDisposed: false, Visible: true } && form.Opacity >= 1f && form.Width > 1)
                     EnsureFormVisibleOnScreen(form);
@@ -185,7 +187,7 @@ static class Program
 
         trayIcon.ShowMainWindow += () =>
         {
-            middleClickPopup?.HidePanels();
+            middleClickPopup?.Hide();
             var popup = EnsureMainPopup();
             if (popup.Visible)
                 popup.Hide();
@@ -225,7 +227,7 @@ static class Program
                     }
 
                     var popup = EnsureMainPopup();
-                    middleClickPopup?.HidePanels();
+                    middleClickPopup?.Hide();
                     if (message == "__SHOW__")
                         popup.ShowPopup();
                     else
@@ -301,7 +303,7 @@ static class Program
 
         globalHotKey.Pressed += () =>
         {
-            middleClickPopup?.HidePanels();
+            middleClickPopup?.Hide();
             var popup = EnsureMainPopup();
             if (popup.Visible)
                 popup.Hide();
@@ -318,6 +320,7 @@ static class Program
                 config.RightDragVerticalTolerance,
                 config.MiddleClickEnabled);
 
+            searchBarHotKey.TryRegister(null, out _);
             if (!globalHotKey.TryRegister(config.HotKey, out var error)
                 && showRegistrationError
                 && !string.IsNullOrWhiteSpace(config.HotKey))
@@ -339,6 +342,11 @@ static class Program
             else if (showRegistrationError)
                 trayIcon.ShowBalloon("本地搜索", searchError +
                     " 可在设置 → 快捷启动中修改；仍可使用中键面板、托盘菜单和对话框底栏。", ToolTipIcon.Warning);
+            var useDoubleCtrl = config.SearchBarHotKey == AppConfig.DoubleCtrl;
+            if (!doubleCtrl.SetEnabled(useDoubleCtrl) && showRegistrationError)
+                trayIcon.ShowBalloon("搜索条", "双击 Ctrl 监听注册失败。", ToolTipIcon.Warning);
+            if (!useDoubleCtrl && !searchBarHotKey.TryRegister(config.SearchBarHotKey, out var barError) && showRegistrationError)
+                trayIcon.ShowBalloon("搜索条", barError, ToolTipIcon.Warning);
         }
 
         fileSearchHotKey.Pressed += () =>
@@ -352,7 +360,7 @@ static class Program
 
         void HideInputPanels()
         {
-            middleClickPopup?.HidePanels();
+            middleClickPopup?.Hide();
             if (mainPopup is { Visible: true }) mainPopup.Hide();
             radialMenuPopup?.HidePanels();
             if (aiActionPicker is { Visible: true }) aiActionPicker.Hide();
@@ -379,43 +387,28 @@ static class Program
             }
         }
 
-        MiddleClickPopup EnsureMiddleClickPopup()
-        {
-            if (middleClickPopup == null || middleClickPopup.IsDisposed)
-            {
-                middleClickPopup = new MiddleClickPopup();
-                middleClickPopup.SearchRequested += (query, source) => ShowFileSearch(query, source);
-                middleClickPopup.FolderRequested += async (folder, _) =>
-                {
-                    HideInputPanels();
-                    try
-                    {
-                        if (fileSearchPopup == null || fileSearchPopup.IsDisposed)
-                            fileSearchPopup = new FileSearchPopup(configManager, launcher);
-                        await fileSearchPopup.ShowFolderAsync(folder);
-                    }
-                    catch (Exception ex) { trayIcon.ShowBalloon("最近目录", ex.Message, ToolTipIcon.Warning); }
-                };
-            }
-            return middleClickPopup;
-        }
+        FileSearchPopup EnsureMiddleClickPopup() =>
+            middleClickPopup ??= new FileSearchPopup(configManager, launcher, compact: true);
 
-        mouseHook.MiddleClicked += (point, sourceWindow) => PostToUi(() =>
+        void ToggleSearchBar(Point point, IntPtr sourceWindow)
         {
             if (settingsDialogOpen) return;
-            if (middleClickPopup is { Visible: true }) { middleClickPopup.HidePanels(); return; }
+            if (middleClickPopup is { Visible: true }) { middleClickPopup.Hide(); return; }
             HideInputPanels();
-            leftGestureSourceWindow = sourceWindow;
-            // 中键是点击呼出，不需要扇区的拖动连贯性，固定用列表与动作面板对齐成两栏。
-            EnsureMiddleClickPopup().ShowPanels(EnsureMainPopup(), EnsureAiActionPicker(), point, sourceWindow);
-        });
+            EnsureMiddleClickPopup().ShowMiddleSearch(point, sourceWindow);
+        }
+
+        void ToggleFromKeyboard() => ToggleSearchBar(Cursor.Position, FileDialogNavigator.CaptureForegroundWindow());
+        doubleCtrl.Pressed += () => PostToUi(ToggleFromKeyboard);
+        searchBarHotKey.Pressed += ToggleFromKeyboard;
+        mouseHook.MiddleClicked += (point, sourceWindow) => PostToUi(() => ToggleSearchBar(point, sourceWindow));
 
         mouseHook.GestureTriggered += (direction, pt, sourceWindow) =>
         {
             // 低级鼠标钩子必须尽快返回。所有窗口创建、布局和显示都投递到 UI 消息队列。
             PostGestureAction(() =>
             {
-                middleClickPopup?.HidePanels();
+                middleClickPopup?.Hide();
                 if (direction == RightDragDirection.Left && !gestureMoveTimer.Enabled)
                     gestureMoveTimer.Start();
 
@@ -548,18 +541,14 @@ static class Program
                     switch (popupPrewarmPhase++)
                     {
                         case 0:
-                            _ = EnsureMainPopup();
+                            if (configManager.Config.MiddleClickEnabled || !string.IsNullOrWhiteSpace(configManager.Config.SearchBarHotKey))
+                                PopupWarmup.CreateHiddenHandles(EnsureMiddleClickPopup());
                             break;
                         case 1:
-                            if (configManager.Config.MiddleClickEnabled)
-                            {
-                                _ = EnsureAiActionPicker();
-                                _ = EnsureMiddleClickPopup();
-                            }
+                            _ = EnsureMainPopup();
                             break;
                         case 2:
-                            if (configManager.Config.MiddleClickEnabled)
-                                EnsureMiddleClickPopup().Prewarm(EnsureMainPopup(), EnsureAiActionPicker(), Cursor.Position);
+                            if (configManager.Config.MiddleClickEnabled) _ = EnsureAiActionPicker();
                             break;
                         case 3:
                             fileSearchPopup ??= new FileSearchPopup(configManager, launcher);
@@ -868,7 +857,7 @@ static class Program
 
         void ShowSettings()
         {
-            middleClickPopup?.HidePanels();
+            middleClickPopup?.Hide();
             // 防止托盘/快捷方式/IPC 重复触发时叠多个设置窗
             if (settingsDialogOpen)
             {

@@ -38,7 +38,8 @@ public sealed class AsyncIconLoader : IDisposable
 
     private void ThreadMain()
     {
-        foreach (var work in _queue.GetConsumingEnumerable())
+        using var queue = _queue;
+        foreach (var work in queue.GetConsumingEnumerable())
         {
             try
             {
@@ -57,10 +58,6 @@ public sealed class AsyncIconLoader : IDisposable
             return;
         _disposed = true;
         _queue.CompleteAdding();
-        if (!_thread.Join(2000))
-        {
-            // 后台线程，进程退出时由 OS 回收
-        }
-        _queue.Dispose();
+        // The STA owns the collection and releases it after its final shell call.
     }
 }

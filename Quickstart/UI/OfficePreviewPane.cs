@@ -25,9 +25,10 @@ public sealed class OfficePreviewPane : UserControl
     private readonly Button _copy = new() { Text = "复制选中", AutoSize = true, Enabled = false, Visible = false };
     private readonly Button _copyAll = new() { Text = "复制全文", AutoSize = true, Enabled = false, Visible = false };
     private readonly Button _open = new() { Text = "打开", AccessibleName = "用默认程序打开", AutoSize = true, Enabled = false };
+    private readonly FileSearchIconButton _back = new(FileSearchGlyph.Back, "返回目录") { Visible = false };
     private readonly FileSearchIconButton _pin = new(FileSearchGlyph.Pin, "钉在最前面") { Visible = false };
     private readonly FileSearchIconButton _close = new(FileSearchGlyph.Close, "关闭预览") { Visible = false };
-    private readonly TableLayoutPanel _toolbar = new() { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1,
+    private readonly TableLayoutPanel _toolbar = new() { Dock = DockStyle.Fill, ColumnCount = 7, RowCount = 1,
         Margin = Padding.Empty, Visible = false };
     private readonly TableLayoutPanel _layout = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty };
     private bool _sizingHeader;
@@ -42,6 +43,7 @@ public sealed class OfficePreviewPane : UserControl
     private string? _allowedNavigation;
     private ulong? _navigationId;
     private string? _reportedPreviewToken;
+    private string? _renderedToken;
     private int _revision;
     private int _copyRevision;
     private bool _ready;
@@ -51,6 +53,7 @@ public sealed class OfficePreviewPane : UserControl
     private long _imageBytes;
 
     public event EventHandler? OpenRequested;
+    internal event EventHandler? BackRequested;
     public event EventHandler? EscapeRequested;
     internal static event Action<string>? FilePreviewed;
     /// <summary>只有独立预览窗启用钉住按钮；本地搜索的内嵌预览保持原样。</summary>
@@ -76,17 +79,21 @@ public sealed class OfficePreviewPane : UserControl
             button.Dock = DockStyle.Fill;
             button.AutoSize = false;
         }
+        _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (var i = 0; i < 5; i++) _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _toolbar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        _toolbar.Controls.Add(_title, 0, 0);
-        _toolbar.Controls.Add(_copy, 1, 0);
-        _toolbar.Controls.Add(_copyAll, 2, 0);
-        _toolbar.Controls.Add(_open, 3, 0);
-        _toolbar.Controls.Add(_pin, 4, 0);
-        _toolbar.Controls.Add(_close, 5, 0);
-        _pin.BackColor = _close.BackColor = UiTheme.Card;
-        _pin.Dock = _close.Dock = DockStyle.Fill;
+        _toolbar.Controls.Add(_back, 0, 0);
+        _toolbar.Controls.Add(_title, 1, 0);
+        _toolbar.Controls.Add(_copy, 2, 0);
+        _toolbar.Controls.Add(_copyAll, 3, 0);
+        _toolbar.Controls.Add(_open, 4, 0);
+        _toolbar.Controls.Add(_pin, 5, 0);
+        _toolbar.Controls.Add(_close, 6, 0);
+        _back.BackColor = _pin.BackColor = _close.BackColor = UiTheme.Card;
+        _back.Dock = _pin.Dock = _close.Dock = DockStyle.Fill;
+        _back.Click += (_, _) => BackRequested?.Invoke(this, EventArgs.Empty);
+        _toolTips.SetToolTip(_back, _back.AccessibleName);
         _pin.Click += (_, _) => TogglePin();
         _close.Click += (_, _) => CloseRequested?.Invoke(this, EventArgs.Empty);
         _toolTips.SetToolTip(_pin, _pin.AccessibleName);
@@ -122,18 +129,21 @@ public sealed class OfficePreviewPane : UserControl
                 button.Size = new Size(TextRenderer.MeasureText(button.Text, button.Font).Width + S(_standalone ? 14 : 20), buttonHeight);
                 button.Margin = new Padding(S(_standalone ? 3 : 8), 0, 0, 0);
             }
-            _pin.MinimumSize = _close.MinimumSize = Size.Empty;
-            _pin.Size = _close.Size = new Size(S(29), buttonHeight);
+            _back.MinimumSize = _pin.MinimumSize = _close.MinimumSize = Size.Empty;
+            _back.Size = _pin.Size = _close.Size = new Size(S(29), buttonHeight);
+            _back.Margin = new Padding(0, 0, S(4), 0);
             _pin.Margin = new Padding(S(4), 0, 0, 0);
             _close.Margin = new Padding(S(2), 0, 0, 0);
         }
         finally { _sizingHeader = false; }
     }
 
-    internal void UseStandaloneToolbar()
+    internal void UseStandaloneToolbar(string backLabel = "返回目录")
     {
+        _back.AccessibleName = backLabel;
+        _toolTips.SetToolTip(_back, backLabel);
         _standalone = true;
-        _pin.Visible = _close.Visible = true;
+        _back.Visible = _pin.Visible = _close.Visible = true;
         _title.Cursor = Cursors.SizeAll;
         _title.ForeColor = UiTheme.TextPrimary;
         foreach (var button in new[] { _copy, _copyAll, _open })
@@ -228,10 +238,15 @@ public sealed class OfficePreviewPane : UserControl
         };
         core.NavigationCompleted += (_, e) =>
         {
-            if (_document?.Kind != "pdf" || e.NavigationId != _navigationId || core.Source != _allowedNavigation) return;
-            if (!e.IsSuccess) { ShowMessage("PDF 预览失败，请用默认程序打开。"); return; }
+            if (_document == null || e.NavigationId != _navigationId) return;
+            if (!e.IsSuccess)
+            {
+                ShowMessage("文件预览失败，请用默认程序打开。");
+                return;
+            }
+            if (_document.Kind != "pdf" || core.Source != _allowedNavigation) return;
             _hint.Text = "选择 PDF 文字后按 Ctrl+C；扫描件不提供文字识别。";
-            ReportDisplayedFile();
+            ShowRenderedDocument();
         };
         _web.KeyDown += (_, e) =>
         {
@@ -337,9 +352,10 @@ public sealed class OfficePreviewPane : UserControl
             if (IsDisposed || revision != _revision || token.IsCancellationRequested) return;
             _document = document;
             var isPdf = document.Kind == "pdf";
-            _hint.Text = isPdf ? "选择 PDF 文字后按 Ctrl+C；扫描件不提供文字识别。" : "正在解析文档…";
-            _message.Visible = false;
-            _web!.Visible = true; _web.BringToFront();
+            // Keep the loading label in front of the live controller. Navigate is
+            // asynchronous and the controller can still be painting the previous file.
+            _message.BringToFront();
+            _web!.Visible = true;
             Navigate(isPdf ? Origin + document.ResourcePath + (_standalone ? "#view=FitH" : "")
                 : $"{Origin}{AssetRoot}index.html?token={document.Token}&kind={document.Kind}{(_standalone ? "&standalone=1" : "")}");
         }
@@ -358,6 +374,7 @@ public sealed class OfficePreviewPane : UserControl
 
     private void ShowMessage(string text)
     {
+        _renderedToken = null;
         _message.Text = text; _message.Visible = true; _message.BringToFront();
         if (_web != null) _web.Visible = false;
     }
@@ -369,9 +386,17 @@ public sealed class OfficePreviewPane : UserControl
         _web?.CoreWebView2?.Navigate(uri);
     }
 
-    private void ReportDisplayedFile()
+    private void ShowRenderedDocument()
     {
-        if (_path == null || _document == null || _web?.Visible != true || _reportedPreviewToken == _document.Token) return;
+        _renderedToken = _document?.Token;
+        _message.Visible = false;
+        ReportVisibleDocument();
+    }
+
+    internal void ReportVisibleDocument()
+    {
+        if (_path == null || _document == null || _web?.Visible != true ||
+            _renderedToken != _document.Token || _reportedPreviewToken == _document.Token) return;
         _reportedPreviewToken = _document.Token;
         FilePreviewed?.Invoke(_path);
     }
@@ -497,7 +522,7 @@ public sealed class OfficePreviewPane : UserControl
                     if (_document.IsImage && root.TryGetProperty("width", out var width) && width.TryGetInt32(out var w)
                         && root.TryGetProperty("height", out var height) && height.TryGetInt32(out var h) && w > 0 && h > 0)
                         ImageDecoded?.Invoke(new Size(w, h));
-                    ReportDisplayedFile();
+                    ShowRenderedDocument();
                     break;
                 case "copy" when _ready && text.Length is > 0 and <= 8 * 1024 * 1024:
                     await CopyDataAsync(text, _document.Token); break;
@@ -511,7 +536,7 @@ public sealed class OfficePreviewPane : UserControl
                     }
                     break;
                 case "hint": _hint.Text = text; break;
-                case "error": _ready = false; _copy.Enabled = _copyAll.Enabled = false; _hint.Text = text; break;
+                case "error": _ready = false; _copy.Enabled = _copyAll.Enabled = false; ShowMessage(text); break;
                 case "escape": EscapeRequested?.Invoke(this, EventArgs.Empty); break;
             }
         }

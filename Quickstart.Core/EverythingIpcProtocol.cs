@@ -8,7 +8,11 @@ public sealed record FileSearchResult(string FullPath, bool IsFolder, long? Size
     public string Name => Path.GetFileName(FullPath.TrimEnd('\\'));
 }
 
-public sealed record FileSearchPage(uint Total, uint Offset, IReadOnlyList<FileSearchResult> Items);
+public sealed record FileSearchPage(uint Total, uint Offset, IReadOnlyList<FileSearchResult> Items)
+{
+    public bool HasSameContents(FileSearchPage? other) =>
+        other != null && Offset == other.Offset && Total == other.Total && Items.SequenceEqual(other.Items);
+}
 
 /// <summary>Everything SDK QUERY2W/LIST2 wire format. All protocol fields are packed DWORDs,
 /// including the reply HWND on 64-bit Windows. No native SDK DLL is required.</summary>

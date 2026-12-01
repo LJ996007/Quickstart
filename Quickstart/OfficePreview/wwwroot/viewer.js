@@ -180,6 +180,12 @@ document.addEventListener('click', event => {
   if (event.target.closest('a')) event.preventDefault();
 }, true);
 
+async function readDocument() {
+  const response = await fetch(`/document/${token}.${kind}`, { cache: 'no-store' });
+  if (!response.ok) throw new Error('文件已切换或无法读取。');
+  return response.arrayBuffer();
+}
+
 async function load() {
   if (!token || !(['docx', 'xlsx', 'xls'].includes(kind) || isMarkdown || isImage)) return;
   const start = performance.now();
@@ -196,9 +202,7 @@ async function load() {
       img.addEventListener('click', () => img.classList.toggle('actual-size'));
       content.replaceChildren(img);
     } else {
-      const [module, response] = await Promise.all([import('./vendor/markdown.js'), fetch(url, { cache: 'no-store' })]);
-      if (!response.ok) throw new Error('无法读取文件。');
-      const buffer = await response.arrayBuffer();
+      const [module, buffer] = await Promise.all([import('./vendor/markdown.js'), readDocument()]);
       const bytes = new Uint8Array(buffer);
       const encoding = bytes[0] === 255 && bytes[1] === 254 ? 'utf-16le' : bytes[0] === 254 && bytes[1] === 255 ? 'utf-16be' : 'utf-8';
       module.render(new TextDecoder(encoding).decode(buffer), content, token);
@@ -215,13 +219,11 @@ async function load() {
   link.rel = 'stylesheet'; link.href = `vendor/${moduleKind}.css`;
   const styleReady = new Promise((resolve, reject) => { link.onload = resolve; link.onerror = reject; });
   document.head.append(link);
-  const [module, response] = await Promise.all([
+  const [module, buffer] = await Promise.all([
     import(`./vendor/${moduleKind}.js`),
-    fetch(`/document/${token}.${kind}`, { cache: 'no-store' }),
+    readDocument(),
     styleReady
   ]);
-  if (!response.ok) throw new Error('文件已切换或无法读取。');
-  const buffer = await response.arrayBuffer();
   message.hidden = true;
   preview = module.default.init(content, kind === 'docx'
     ? { renderAltChunks: false, ignoreLastRenderedPageBreak: false, useBase64URL: false }
@@ -229,7 +231,7 @@ async function load() {
         cellSelected: selectedCell, cellsSelected: selectedCell });
   await preview.preview(buffer);
   ready = true;
-  scheduleFit();
+  if (standalone) fitContent();
   notify('ready', `${Math.round(performance.now() - start)} ms`);
 }
 function selectedCell() {

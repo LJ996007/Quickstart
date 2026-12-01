@@ -5,15 +5,12 @@ using Quickstart.Core;
 using Quickstart.Utils;
 
 /// <summary>
-/// 独立文件预览窗：在目录浏览里单击文件时贴着目录窗弹出，内容复用应用内置的
-/// <see cref="OfficePreviewPane"/>。窗口不抢焦点，按文件类型 / 图片比例自动定尺寸，
-/// 保证文字和表格看得清。
+/// 从目录进入的独立预览窗口，可通过任务栏切回，或返回原目录。
 /// </summary>
 internal sealed class FilePreviewPopup : Form
 {
     private const int MinLogicalWidth = 760;
     private const int MinLogicalHeight = 700;
-    private const int GapLogical = 8;
 
     private readonly OfficePreviewPane _pane = new() { Dock = DockStyle.Fill };
     private string? _path;
@@ -22,30 +19,33 @@ internal sealed class FilePreviewPopup : Form
     private Rectangle _folderBounds;
     private const int ResizeGrip = 6;
 
-    /// <summary>目录浏览窗当前位置，用于靠边摆放和「点回列表不算关闭」判断。</summary>
-    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
-    public Func<Rectangle>? OwnerBounds { get; set; }
-
-    /// <summary>用户按 Esc 或点到两个窗口之外，由目录浏览决定一起关闭。</summary>
-    public event Action? Dismissed;
+    public event Action? BackRequested;
     public event Action? OpenRequested;
 
-    public FilePreviewPopup()
+    internal static bool CanPreviewFile(FileSearchResult file, out string reason)
+    {
+        reason = !OfficePreviewDocument.IsSupported(file.FullPath) ? "此类型暂不支持预览，双击或用默认程序打开"
+            : file.Size > OfficePreviewDocument.MaxFileBytes ? "文件超过 64 MB，双击用默认程序打开" : "";
+        return reason.Length == 0;
+    }
+
+    public FilePreviewPopup() : this("返回目录") { }
+
+    internal FilePreviewPopup(string backLabel)
     {
         Text = "文件预览";
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
-        ShowInTaskbar = false;
-        TopMost = true;
-        BackColor = UiTheme.Border;
+        ShowInTaskbar = true;
+        BackColor = UiTheme.Card;
         SetStyle(ControlStyles.ResizeRedraw, true);
         DoubleBuffered = true;
         ForeColor = UiTheme.TextPrimary;
         FormStyler.ApplyRounded(this);
         FormStyler.DisablePopupTransitions(this);
         Controls.Add(_pane);
-        _pane.UseStandaloneToolbar();
+        _pane.UseStandaloneToolbar(backLabel);
         _pane.TitleDragRequested += BeginTitleDrag;
         _pane.ImageDecoded += pixels =>
         {
@@ -55,71 +55,29 @@ internal sealed class FilePreviewPopup : Form
         };
 
         _pane.OpenRequested += (_, _) => OpenRequested?.Invoke();
-        _pane.EscapeRequested += (_, _) => Dismiss();
-        _pane.CloseRequested += (_, _) => Dismiss();
-        Deactivate += OnPreviewDeactivate;
+        _pane.BackRequested += (_, _) => BackRequested?.Invoke();
+        _pane.PinToggled += (_, _) => TopMost = _pane.Pinned;
+        _pane.EscapeRequested += (_, _) => Hide();
+        _pane.CloseRequested += (_, _) => Hide();
         FormClosing += (_, e) =>
         {
             if (e.CloseReason != CloseReason.UserClosing) return;
             e.Cancel = true;
-            Dismiss();
+            Hide();
         };
     }
 
-    private bool _dismissing;
-
-    /// <summary>程序主动隐藏（换文件、目录窗关闭等）不算用户关窗，不再触发 Dismissed。</summary>
     protected override void SetVisibleCore(bool value)
     {
-        if (value)
+        var wasVisible = Visible;
+        base.SetVisibleCore(value);
+        if (!value && wasVisible)
         {
-            base.SetVisibleCore(true);
-            return;
+            _path = null;
+            _imagePixels = null;
+            _pane.Clear();
         }
-        var wasDismissing = _dismissing;
-        _dismissing = true;
-        try
-        {
-            var wasVisible = Visible;
-            base.SetVisibleCore(false);
-            if (wasVisible)
-            {
-                _path = null;
-                _imagePixels = null;
-                _pane.Clear();
-            }
-        }
-        finally { _dismissing = wasDismissing; }
     }
-
-    /// <summary>用户关闭（Esc / 点到外面）：隐藏本窗并通知目录浏览一起关闭。</summary>
-    private void Dismiss()
-    {
-        if (!Visible) return;
-        Hide();
-        Dismissed?.Invoke();
-    }
-
-    /// <summary>前台窗口是不是本预览窗（或它的子窗口、菜单）：WebView2 拿焦点时不让目录窗误关。</summary>
-    public bool IsForegroundOrOwnsForeground()
-    {
-        var foreground = GetForegroundWindow();
-        return foreground != IntPtr.Zero && GetAncestor(foreground, GaRoot) == Handle;
-    }
-
-    private const uint GaRoot = 2;
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr GetAncestor(IntPtr window, uint flags);
-
-    /// <summary>显示（或换文件）时不抢目录窗的激活，避免打开预览就关掉目录列表。</summary>
-    protected override bool ShowWithoutActivation => true;
-
-    public bool IsShowing(string path) =>
-        Visible && string.Equals(_path, path, StringComparison.OrdinalIgnoreCase);
 
     internal Task WarmUpAsync(string path, Rectangle ownerBounds)
     {
@@ -132,32 +90,43 @@ internal sealed class FilePreviewPopup : Form
         return _pane.WarmUpAsync();
     }
 
+    // Start the same preview while the list is still receiving a possible second click.
+    // Never replace a visible (possibly pinned) document before the click is confirmed.
+    internal void PrepareFile(string path, Rectangle ownerBounds)
+    {
+        if (Visible) return;
+        _path = path;
+        _imagePixels = null;
+        _folderBounds = ownerBounds;
+        PopupWarmup.Run(() =>
+        {
+            ApplyBounds(path, ownerBounds);
+            if (!IsHandleCreated) PopupWarmup.CreateHiddenHandles(this);
+        });
+        _ = _pane.PreviewAsync(path);
+    }
+
+    internal void DiscardPreparedFile()
+    {
+        if (Visible || _path == null) return;
+        _path = null;
+        _imagePixels = null;
+        _pane.Clear();
+    }
+
     public void ShowFile(string path, Rectangle folderBounds)
     {
         if (!string.Equals(path, _path, StringComparison.OrdinalIgnoreCase)) _imagePixels = null;
         _path = path;
         _folderBounds = folderBounds;
+        Text = Path.GetFileName(path) + " - 文件预览";
+        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         // Keep a manually arranged preview in place while switching documents.
         if (!Visible || _manualSize == null) ApplyBounds(path, folderBounds);
         _ = _pane.PreviewAsync(path);
         if (!Visible) Show();
-    }
-
-    public void FollowOwner(Rectangle folderBounds)
-    {
-        _folderBounds = folderBounds;
-        if (Visible && _path != null && !Pinned && _manualSize == null) ApplyBounds(_path, folderBounds);
-    }
-
-    internal bool WouldCoverClick(string path, Rectangle folderBounds, Point click)
-    {
-        if (Visible && _manualSize != null) return Bounds.Contains(click);
-        var bounds = ComputeBounds(path, folderBounds);
-        if (bounds.Contains(click)) return true;
-        // A new image can grow after decoding. Preserve the double-click target
-        // on small screens until its final dimensions are known.
-        return _manualSize == null && OfficePreviewDocument.IsImageKind(Path.GetExtension(path).TrimStart('.').ToLowerInvariant())
-            && ComputeBounds(path, folderBounds, new Size(1100, 960)).Contains(click);
+        _pane.ReportVisibleDocument();
+        Activate();
     }
 
     private void ApplyBounds(string path, Rectangle folderBounds)
@@ -189,7 +158,7 @@ internal sealed class FilePreviewPopup : Form
 
     protected override void OnPaintBackground(PaintEventArgs e)
     {
-        e.Graphics.Clear(UiTheme.Card);
+        base.OnPaintBackground(e);
         using var border = new Pen(UiTheme.Border);
         e.Graphics.DrawRectangle(border, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
     }
@@ -201,30 +170,15 @@ internal sealed class FilePreviewPopup : Form
         SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); // WM_NCLBUTTONDOWN, HTCAPTION
     }
 
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var cp = base.CreateParams;
-            cp.Style |= 0x00040000; // WS_THICKFRAME: enable the OS sizing loop.
-            return cp;
-        }
-    }
-
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         if (keyData != Keys.Escape) return base.ProcessCmdKey(ref msg, keyData);
-        Dismiss();
+        Hide();
         return true;
     }
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == 0x83) // WM_NCCALCSIZE: keep the entire borderless window as client area.
-        {
-            m.Result = IntPtr.Zero;
-            return;
-        }
         base.WndProc(ref m);
         if (m.Msg != 0x84 || m.Result != (IntPtr)1) return; // WM_NCHITTEST, HTCLIENT
         var packed = m.LParam.ToInt64();
@@ -245,25 +199,7 @@ internal sealed class FilePreviewPopup : Form
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
 
-    /// <summary>是否已经钉在最前面：钉住后不再随失焦或目录窗关闭而隐藏。</summary>
-    public bool Pinned => _pane.Pinned;
-
-    /// <summary>目录窗关闭时调用：没钉住就一起关掉，钉住了就留在最前面。</summary>
-    public void HideUnlessPinned()
-    {
-        if (!Pinned) Hide();
-    }
-
-    private void OnPreviewDeactivate(object? sender, EventArgs e)
-    {
-        if (Pinned || _dismissing) return;
-        // 光标还在自己身上或回到目录列表（正在换文件）时不关闭。
-        if (Bounds.Contains(Cursor.Position)) return;
-        if (OwnerBounds?.Invoke().Contains(Cursor.Position) == true) return;
-        Dismiss();
-    }
-
-    private Rectangle ComputeBounds(string path, Rectangle folderBounds, Size? wantedSize = null)
+    private Rectangle ComputeBounds(string path, Rectangle folderBounds)
     {
         var screen = Screen.FromRectangle(folderBounds);
         var dpi = UiScaleHelper.GetDpiForScreen(screen);
@@ -271,19 +207,15 @@ internal sealed class FilePreviewPopup : Form
         var area = screen.WorkingArea;
         var margin = S(8);
         var available = new Size(Math.Max(1, area.Width - margin * 2), Math.Max(1, area.Height - margin * 2));
-        var wanted = _manualSize ?? wantedSize ?? WantedSize(path, dpi);
+        var wanted = _manualSize ?? WantedSize(path, dpi);
         var min = _manualSize.HasValue ? MinimumSize : new Size(S(MinLogicalWidth), S(MinLogicalHeight));
         var size = new Size(
             Math.Clamp(S(wanted.Width), Math.Min(min.Width, available.Width), available.Width),
             Math.Clamp(S(wanted.Height), Math.Min(min.Height, available.Height), available.Height));
-        var gap = S(GapLogical);
-        var x = folderBounds.Right + gap;
-        if (x + size.Width > area.Right - margin) x = folderBounds.Left - gap - size.Width;
-        var y = folderBounds.Top;
         return new Rectangle(
             new Point(
-                Math.Clamp(x, area.Left + margin, Math.Max(area.Left + margin, area.Right - margin - size.Width)),
-                Math.Clamp(y, area.Top + margin, Math.Max(area.Top + margin, area.Bottom - margin - size.Height))),
+                Math.Clamp(folderBounds.Left, area.Left + margin, Math.Max(area.Left + margin, area.Right - margin - size.Width)),
+                Math.Clamp(folderBounds.Top, area.Top + margin, Math.Max(area.Top + margin, area.Bottom - margin - size.Height))),
             size);
     }
 

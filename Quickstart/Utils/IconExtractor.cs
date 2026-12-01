@@ -189,6 +189,17 @@ public static class IconExtractor
         return icon;
     }
 
+    // Caller owns this icon. Let the shell resolve the actual item (including a .lnk's
+    // explicit icon location, target icon, per-file handlers and customized folders).
+    internal static Icon ReadItemIcon(string path, bool directory)
+    {
+        var attributes = directory ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        return QueryShellIcon(path, attributes, useFileAttributes: false, useLargeIcon: true)
+            ?? QueryShellIcon(directory ? "folder" : "file" + Path.GetExtension(path), attributes,
+                useFileAttributes: true, useLargeIcon: true)
+            ?? (Icon)SystemIcons.Application.Clone();
+    }
+
     private static Icon? QueryShellIcon(string lookupPath, uint attrs, bool useFileAttributes, bool useLargeIcon)
     {
         var shfi = new SHFILEINFO();

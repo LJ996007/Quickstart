@@ -184,7 +184,9 @@ if ($releaseExists) {
     if ($LASTEXITCODE -ne 0) { throw "gh release edit failed" }
 } else {
     Write-Host "Creating release $tag"
-    gh release create $tag @($assets.ToArray()) --title "Quickstart $tag" --notes-file $releaseNotesPath
+    $releaseCommit = git rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0) { throw "Cannot resolve release commit" }
+    gh release create $tag @($assets.ToArray()) --target $releaseCommit --title "Quickstart $tag" --notes-file $releaseNotesPath
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
 }
 

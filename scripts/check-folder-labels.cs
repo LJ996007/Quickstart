@@ -27,7 +27,7 @@ static class FolderLabelChecks
         TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.SingleLine).Width;
 
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
         var root = Path.GetFullPath("artifacts/debug/checks/folder-labels");
         AppPaths.SetRootForTests(Path.Combine(root, "config"));
@@ -61,6 +61,9 @@ static class FolderLabelChecks
         for (var i = 0; i < paths.Length; i++) config.Config.RecentFolders[paths[i]] = DateTime.UtcNow.AddMinutes(-i);
         using var dialog = new Form { Text = "Folder label fixture", Bounds = new Rectangle(100, 100, 900, 500) };
         dialog.Show(); dialog.Hide(); dialog.Show();
+        CheckDoubleCtrl();
+        CheckRecentMenu(config, paths, dialog, root);
+        if (args.Contains("--recent-only")) return;
         using var bar = new DialogQuickBar(config);
         bar.Bind(new FileDialogTarget(dialog.Handle, (uint)Environment.ProcessId, false, false, dialog.Text));
         foreach (var width in new[] { 480, 640, 900 })
@@ -100,17 +103,43 @@ static class FolderLabelChecks
             bar.DrawToBitmap(bitmap, bar.ClientRectangle);
             bitmap.Save(Path.Combine(root, $"quickbar-{width}.png"));
         }
-        var type = App.GetType("Quickstart.UI.MiddleClickPopup")!;
-        using var middle = (Form)Activator.CreateInstance(type)!;
+        Console.WriteLine($"PASS {cases} measured label cases, roots/UNC/Unicode, same-name parents, responsive shortcuts, full-path tooltips and exact navigation targets.");
+    }
+    private static void CheckDoubleCtrl()
+    {
+        var type = App.GetType("Quickstart.Core.DoubleCtrlGesture")!;
+        using var listener = (IDisposable)Activator.CreateInstance(type)!;
+        bool Key(bool ctrl, bool up, uint time) =>
+            (bool)Call(listener, "ProcessKey", ctrl, up, 1, time)!;
+        Check(!Key(true, false, 100) && !Key(true, true, 120), "Single Ctrl fired");
+        Check(!Key(true, false, 160) && Key(true, true, 180), "Double Ctrl missed");
+        Key(true, false, 200); Key(false, false, 210); Key(false, true, 220);
+        Check(!Key(true, true, 230), "Chord counted as tap");
+        Key(true, false, 240);
+        Check(!Key(true, true, 250), "Ctrl+C followed by Ctrl fired");
+        Key(true, false, 5000);
+        Check(!Key(true, true, 5010), "Slow double tap fired");
+        Key(true, false, 5020); Key(true, false, 5300);
+        Check(!Key(true, true, 8500), "Held Ctrl fired");
+        Console.WriteLine("PASS Ctrl taps, chord, timeout and hold");
+    }
+
+    private static void CheckRecentMenu(ConfigManager config, string[] paths, Form dialog, string root)
+    {
+        using var middle = new FileSearchPopup(config, new ProcessLauncher(config), compact: true);
         var folders = paths.Select(FolderDirectoryService.FromPath).ToArray();
+        middle.Width = 760;
         Call(middle, "PopulateRecentFolders", (object)folders);
         var menu = Field<ContextMenuStrip>(middle, "_recentMenu");
-        Check(menu.Items.Count == 4 && menu.Items.Cast<ToolStripMenuItem>().All(i => i.Text!.Contains(" · ")), "Menu lacks parent labels");
-        Check(menu.Items.Cast<ToolStripMenuItem>().Select(i => i.ToolTipText).SequenceEqual(paths), "Menu full paths changed");
-        string? requested = null;
-        type.GetEvent("FolderRequested")!.AddEventHandler(middle, new Action<string, IntPtr>((path, _) => requested = path));
-        ((ToolStripMenuItem)menu.Items[1]).PerformClick();
-        Check(requested == paths[1], "Abbreviated label navigated to the wrong directory");
+        Check(menu.Items.Count == 5 && menu.Items.Cast<ToolStripMenuItem>().All(i => i.Text!.Contains(" · ")), "Menu lacks parent labels");
+        Check(!menu.ShowItemToolTips, "Recent menu shows hover tooltips");
+        Check(menu.Items.Cast<ToolStripMenuItem>().Skip(1).Select(i => i.AccessibleDescription).SequenceEqual(paths), "Accessible paths changed");
+        Check(menu.Items[1].Text == @"05 开评标文件 · 项目甲-图书馆视频监控增补项目 · C:\", "Three path levels incorrect");
+        var first = menu.Items[1];
+        Call(middle, "PopulateRecentFolders", (object)folders);
+        Check(ReferenceEquals(first, menu.Items[1]), "Warm open rebuilt menu items");
+        ((ToolStripMenuItem)menu.Items[2]).PerformClick();
+        Check(Field<string>(middle, "_folder") == paths[1], "Abbreviated label navigated to the wrong directory");
         menu.Show(dialog, new Point(10, 40));
         Application.DoEvents();
         using (var bitmap = new Bitmap(menu.Width, menu.Height))
@@ -118,7 +147,11 @@ static class FolderLabelChecks
             menu.DrawToBitmap(bitmap, menu.ClientRectangle);
             bitmap.Save(Path.Combine(root, "recent-menu.png"));
         }
+        menu.Items[3].Select();
+        Call(menu, "ProcessDialogKey", Keys.Enter);
+        Application.DoEvents();
+        Check(Field<string>(middle, "_folder") == paths[2], "Enter navigated to the wrong directory");
         menu.Close();
-        Console.WriteLine($"PASS {cases} measured label cases, roots/UNC/Unicode, same-name parents, responsive shortcuts, full-path tooltips and exact navigation targets.");
+        Console.WriteLine("PASS three levels, cached rows, disabled hover tooltips, click and Enter navigation");
     }
 }

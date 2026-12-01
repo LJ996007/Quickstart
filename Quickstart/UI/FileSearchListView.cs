@@ -3,21 +3,7 @@ namespace Quickstart.UI;
 /// <summary>Keep native hot-label painting out of the custom Details renderer.</summary>
 internal sealed class FileSearchListView : ListView
 {
-    private readonly ToolTip _pathTip = new();
-    private readonly System.Windows.Forms.Timer _tipDelay = new() { Interval = 650 };
-    private ListViewItem? _hovered;
-    private Point _tipPoint;
-
-    public FileSearchListView()
-    {
-        DoubleBuffered = true;
-        _tipDelay.Tick += (_, _) =>
-        {
-            _tipDelay.Stop();
-            if (_hovered != null && !string.IsNullOrEmpty(_hovered.ToolTipText))
-                _pathTip.Show(_hovered.ToolTipText, this, _tipPoint.X + 12, _tipPoint.Y + 20, 5000);
-        };
-    }
+    public FileSearchListView() => DoubleBuffered = true;
 
     protected override void WndProc(ref Message m)
     {
@@ -30,20 +16,9 @@ internal sealed class FileSearchListView : ListView
             var point = new Point(unchecked((short)value), unchecked((short)(value >> 16)));
             var tracking = new MouseTracking { Size = System.Runtime.InteropServices.Marshal.SizeOf<MouseTracking>(), Flags = 2, Window = Handle };
             TrackMouseEvent(ref tracking);
-            var item = GetItemAt(point.X, point.Y);
-            if (item != _hovered)
-            {
-                _tipDelay.Stop(); _pathTip.Hide(this);
-                _hovered = item; _tipPoint = point;
-                if (item != null) _tipDelay.Start();
-            }
             OnMouseMove(new MouseEventArgs(MouseButtons.None, 0, point.X, point.Y, 0));
             m.Result = IntPtr.Zero;
             return;
-        }
-        if (m.Msg is 0x2A3 or 0x201 or 0x204 or 0x20A) // leave, click, right click, wheel
-        {
-            _hovered = null; _tipDelay.Stop(); _pathTip.Hide(this);
         }
         base.WndProc(ref m);
     }
@@ -52,10 +27,4 @@ internal sealed class FileSearchListView : ListView
     private struct MouseTracking { public int Size; public int Flags; public IntPtr Window; public int HoverTime; }
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool TrackMouseEvent(ref MouseTracking tracking);
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing) { _tipDelay.Dispose(); _pathTip.Dispose(); }
-        base.Dispose(disposing);
-    }
 }

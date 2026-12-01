@@ -34,6 +34,7 @@ public sealed class SettingsForm : Form
     private readonly CheckBox _rightDragCheck;
     private readonly CheckBox _middleClickCheck;
     private readonly TextBox _fileSearchHotKeyBox;
+    private readonly TextBox _barHotKeyBox;
     private readonly CheckBox _fileDialogNavigationCheck;
     private readonly NumericUpDown _gestureDistanceBox;
     private readonly NumericUpDown _gestureToleranceBox;
@@ -188,12 +189,15 @@ public sealed class SettingsForm : Form
         _hotKeyBox = CreateTextBox(config.HotKey);
         _hotKeyBox.PlaceholderText = "例如 Ctrl+Shift+Space；留空表示禁用";
         var hotKeyRow = CreateLabeledFieldRow("全局快捷键", _hotKeyBox, labelWidth: 88);
+        _barHotKeyBox = CreateTextBox(config.SearchBarHotKey);
+        _barHotKeyBox.PlaceholderText = "双击 Ctrl 或 Ctrl+Alt+K；留空禁用";
+        var barHotKeyRow = CreateLabeledFieldRow("搜索条", _barHotKeyBox, labelWidth: 88);
         _fileSearchHotKeyBox = CreateTextBox(config.FileSearchHotKey);
         _fileSearchHotKeyBox.PlaceholderText = "Ctrl+Alt+Space；留空禁用";
         var fileSearchHotKeyRow = CreateLabeledFieldRow("本地搜索", _fileSearchHotKeyBox, labelWidth: 88);
 
         _rightDragCheck = CreateCheckBox("启用右键拖动手势", config.RightDragEnabled);
-        _middleClickCheck = CreateCheckBox("中键单击展开快捷启动、动作面板和搜索框", config.MiddleClickEnabled);
+        _middleClickCheck = CreateCheckBox("中键单击打开搜索条", config.MiddleClickEnabled);
         _fileDialogNavigationCheck = CreateCheckBox("打开/保存时自动显示目录搜索与收藏栏（含 WPS）", config.FileDialogNavigationEnabled);
         _rightDragCheck.Margin = new Padding(0, 4, 0, 2);
 
@@ -600,10 +604,10 @@ public sealed class SettingsForm : Form
         var folderFavoritesButton = new Button { Text = "设置目录收藏来源 / 管理收藏…", AutoSize = true };
         folderFavoritesButton.Click += (_, _) => { using var editor = new FolderFavoritesForm(_configManager); editor.ShowDialog(this); };
         var launchPage = CreatePagePanel(
-            CreateCard("快捷键", hotKeyRow, fileSearchHotKeyRow, _fileDialogNavigationCheck),
+            CreateCard("快捷键", hotKeyRow, barHotKeyRow, fileSearchHotKeyRow, _fileDialogNavigationCheck),
             CreateCard("对话框目录", CreateHintLabel("底部按钮显示最近使用目录；点击 ☆ 收藏查看收藏，支持 Opus、Quickstart 或合并。"), folderFavoritesButton),
             CreateCard("鼠标中键", _middleClickCheck,
-                CreateHintLabel("单击滚轮即显示完整快捷启动和动作面板，上方可直接输入关键词进行 Everything 搜索。开启后接管中键，关闭可恢复浏览器中键开标签等原有功能。")),
+                CreateHintLabel("关闭后可恢复浏览器中键开标签等原有操作。")),
             CreateCard("右键拖动手势",
                 _rightDragCheck, gestureHintLabel, gestureOptionsPanel));
 
@@ -1017,7 +1021,7 @@ public sealed class SettingsForm : Form
             var labelWidth = UiScaleHelper.Scale(this, 88);
             var gestureLabelScaled = UiScaleHelper.Scale(this, gestureLabelWidth);
             var pathLabelScaled = UiScaleHelper.Scale(this, pathLabelWidth);
-            foreach (var row in new[] { hotKeyRow, fileSearchHotKeyRow, searchToolsRow, ocrAkRow, ocrSkRow })
+            foreach (var row in new[] { hotKeyRow, barHotKeyRow, fileSearchHotKeyRow, searchToolsRow, ocrAkRow, ocrSkRow })
             {
                 if (row.ColumnStyles.Count > 0 && row.ColumnStyles[0].SizeType == SizeType.Absolute)
                     row.ColumnStyles[0].Width = labelWidth;
@@ -1555,6 +1559,19 @@ public sealed class SettingsForm : Form
             _fileSearchHotKeyBox.Focus();
             return;
         }
+        var barHotKey = _barHotKeyBox.Text.Trim();
+        if (barHotKey.Replace(" ", "").Equals("双击Ctrl", StringComparison.OrdinalIgnoreCase))
+            barHotKey = AppConfig.DoubleCtrl;
+        if (barHotKey.Length > 0 && barHotKey != AppConfig.DoubleCtrl &&
+            (!GlobalHotKey.TryParse(barHotKey, out var mods, out var key, out var barError) ||
+             new[] { hotKey, searchHotKey }.Any(value => GlobalHotKey.TryParse(value, out var m, out var k, out _) && m == mods && k == key)))
+        {
+            DialogPresenter.ShowMessage(this, barError.Length == 0 ? "搜索条快捷键与其他快捷键重复。" : barError,
+                "搜索条快捷键", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            _navList.SelectedIndex = 1;
+            _barHotKeyBox.Focus();
+            return;
+        }
         if (_leftDragActionBox.SelectedIndex == 1 && !File.Exists(everythingPath))
         {
             DialogPresenter.ShowMessage(
@@ -1580,6 +1597,7 @@ public sealed class SettingsForm : Form
             _ => OpenWith.TotalCommander
         };
         config.HotKey = hotKey;
+        config.SearchBarHotKey = barHotKey;
         config.FileSearchHotKey = searchHotKey;
         config.FileDialogNavigationEnabled = _fileDialogNavigationCheck.Checked;
         config.RightDragEnabled = _rightDragCheck.Checked;
