@@ -5,15 +5,18 @@ public static class LocalFolderBrowser
 {
     public static Task<FileSearchPage> ReadAsync(string folder, string filter, int kind, uint offset,
         uint sort, CancellationToken token, string? selectedPath = null, bool includeSubfolders = false,
-        IReadOnlyDictionary<string, DateTime>? lastUsed = null)
-        => Task.Run(() => Read(folder, filter, kind, offset, sort, token, selectedPath, includeSubfolders, lastUsed), token);
+        IReadOnlyDictionary<string, DateTime>? lastUsed = null, FileSearchRanking? ranking = null)
+        => Task.Run(() => Read(folder, filter, kind, offset, sort, token, selectedPath, includeSubfolders, lastUsed, ranking), token);
 
     private static FileSearchPage Read(string folder, string filter, int kind, uint offset,
-        uint sort, CancellationToken token, string? selectedPath, bool includeSubfolders, IReadOnlyDictionary<string, DateTime>? lastUsed)
+        uint sort, CancellationToken token, string? selectedPath, bool includeSubfolders, IReadOnlyDictionary<string, DateTime>? lastUsed,
+        FileSearchRanking? ranking)
     {
         token.ThrowIfCancellationRequested();
         var items = new List<FileSearchResult>();
         var directory = new DirectoryInfo(folder);
+        var terms = new FileSearchTerms(filter);
+        var rootStart = directory.Parent?.FullName.Length ?? 0;
         // Root errors must reach the caller; silently ignoring them would look like an empty folder.
         var options = new EnumerationOptions
         {
@@ -32,7 +35,7 @@ public static class LocalFolderBrowser
                 foreach (var entry in current.EnumerateFileSystemInfos("*", options))
                 {
                     token.ThrowIfCancellationRequested();
-                    var matches = entry.Name.Contains(filter, StringComparison.OrdinalIgnoreCase);
+                    var matches = terms.Text.Length == 0 || terms.MatchesLocal(entry.Name, entry.FullName.AsSpan(rootStart));
                     if (!matches && (!includeSubfolders || entry is not DirectoryInfo)) continue;
                     try
                     {
@@ -58,7 +61,7 @@ public static class LocalFolderBrowser
 
         token.ThrowIfCancellationRequested();
         var byKind = items.OrderByDescending(item => item.IsFolder);
-        var ordered = lastUsed != null
+        var ordered = ranking != null ? ranking.Order(items) : lastUsed != null
             ? items.OrderByDescending(item => lastUsed.GetValueOrDefault(item.FullPath)).ThenByDescending(item => item.ModifiedAt)
             : sort switch
         {

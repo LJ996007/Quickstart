@@ -20,7 +20,6 @@ public sealed partial class FileSearchPopup
     private int _recentRequest;
     private bool _recentPending;
     private FilePreviewPopup? _standalonePreview;
-    private FileSearchResult? _clickedFile;
     private Point _anchor;
     private bool _dragged;
     private bool _moving;
@@ -34,11 +33,33 @@ public sealed partial class FileSearchPopup
     private async Task<FileSearchPage> SearchIndexAsync(uint sort, string? selection, Func<bool> current, CancellationToken token)
     {
         var query = _query.Text.Trim();
-        var indexed = _client.SearchAsync(_config.Config.EverythingPath, EffectiveQuery, _offset, sort, token, retry =>
+        var ranking = _ranking;
+        var offset = _offset;
+        var limit = ranking == null ? EverythingIpcProtocol.PageSize : EverythingIpcProtocol.RankingWindow;
+        var start = offset / (uint)limit * (uint)limit;
+        // Rank a bounded window once, then slice it into ordinary pages. Re-sorting each
+        // page against live preview history would duplicate or skip files on Back.
+        async Task<FileSearchPage> ReadIndexAsync()
         {
-            if (current()) _status.Text = $"Everything 查询超时，正在自动重试（{retry}/2）…";
-        });
-        if (!_compact || _offset != 0 || sort != 1 || _filter.SelectedIndex == 2 || !ApplicationShortcuts.IsNameQuery(query))
+            var window = _rankedWindow;
+            if (ranking == null || window?.Offset != start)
+            {
+                window = await _client.SearchAsync(_config.Config.EverythingPath, EffectiveQuery, start,
+                    ranking == null ? sort : 14u, token, retry =>
+                    {
+                        if (current()) _status.Text = $"Everything 查询超时，正在自动重试（{retry}/2）…";
+                    }, limit);
+                if (ranking == null) return window;
+                var sorted = await Task.Run(() => ranking.Order(window.Items).ToArray(), token);
+                token.ThrowIfCancellationRequested();
+                window = window with { Items = sorted };
+                if (current()) _rankedWindow = window;
+            }
+            return new FileSearchPage(window.Total, offset, window.Items.Skip((int)(offset - start))
+                .Take(EverythingIpcProtocol.PageSize).ToArray());
+        }
+        var indexed = ReadIndexAsync();
+        if (!_compact || _offset != 0 || _sort.SelectedIndex != 0 || _filter.SelectedIndex == 2 || !ApplicationShortcuts.IsNameQuery(query))
             return await indexed;
 
         // Let a valid launcher open immediately even when the Everything server is still starting.
@@ -60,8 +81,10 @@ public sealed partial class FileSearchPopup
         token.ThrowIfCancellationRequested();
         var page = await indexed;
         var standard = await launchers;
-        var extra = page.Items.Where(i => !i.IsFolder && Path.GetExtension(i.FullPath).Equals(".lnk", StringComparison.OrdinalIgnoreCase))
-            .Select(i => i.FullPath).Except(standard.Select(i => i.Link.FullPath), StringComparer.OrdinalIgnoreCase).ToArray();
+        var extra = (_rankedWindow ?? page).Items.Where(i => !i.IsFolder && Path.GetExtension(i.FullPath).Equals(".lnk", StringComparison.OrdinalIgnoreCase)
+                && !i.FullPath.Contains(@"\Microsoft\Windows\Recent\", StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(i => Path.GetFileNameWithoutExtension(i.Name).Equals(query, StringComparison.OrdinalIgnoreCase))
+            .Select(i => i.FullPath).Except(standard.Select(i => i.Link.FullPath), StringComparer.OrdinalIgnoreCase).Take(32).ToArray();
         if (extra.Length > 0)
         {
             var matches = await ApplicationShortcuts.FindAsync(query, extra, token);
@@ -92,7 +115,7 @@ public sealed partial class FileSearchPopup
         _query.TextChanged += (_, _) => CancelRecentMenu();
         _recent = new RoundedButton
         {
-            Text = "最近目录", AccessibleName = "Windows 最近目录", Dock = DockStyle.Fill,
+            Text = "最近目录", AccessibleName = "最近目录", Dock = DockStyle.Fill,
             CornerRadius = FormStyler.StandardCornerRadius, NormalBackColor = UiTheme.Card,
             NormalBorderColor = UiTheme.Border, HoverBorderColor = UiTheme.AccentMuted,
             PressedBorderColor = UiTheme.AccentMuted, HoverBackColor = UiTheme.ButtonHoverFill,
@@ -104,10 +127,10 @@ public sealed partial class FileSearchPopup
         _top.Controls.Add(_recent, 4, 0);
         _recent.Cursor = _results.Cursor = _footer.Cursor = _navigation.Cursor = Cursors.Default;
         _recent.Click += async (_, _) => await ShowRecentFoldersAsync();
-        _previewDelay.Interval = SystemInformation.DoubleClickTime;
         Deactivate += (_, _) =>
         {
-            if (Visible && !_recentMenu.Visible && !_menu.Visible && !_query.Composing) Hide();
+            if (!Disposing && !IsDisposed && Visible && !_recentMenu.Visible && !_menu.Visible && !_query.Composing
+                && _sidePreview?.CheckActivation() != true) Hide();
         };
     }
 
@@ -146,7 +169,7 @@ public sealed partial class FileSearchPopup
             if (!_moving || surface.Capture) return;
             _moving = false;
             _dragged = true;
-            _anchor = new Point(Left + Width / 2, Top + S(21));
+            _anchor = new Point(Left + Math.Min(S(760), Screen.FromControl(this).WorkingArea.Width) / 2, Top + S(21));
             FitMiddleSearch();
         };
     }
@@ -197,45 +220,30 @@ public sealed partial class FileSearchPopup
             _layout.RowStyles[5].Height = footerHeight;
         }
         var area = Screen.FromPoint(_anchor).WorkingArea;
-        var width = Math.Min(S(760), area.Width);
-        var height = Math.Min(expanded ? S(382) : S(42) + Padding.Vertical, area.Height);
+        var idleWidth = Math.Min(S(760), area.Width);
+        var expandedWidth = Math.Clamp((int)(area.Width * .68), S(900), S(1320));
+        var expandedHeight = Math.Min(Math.Clamp((int)(area.Height * .48), S(340), S(600)), area.Height);
+        var width = expanded ? Math.Min(expandedWidth, area.Width) : idleWidth;
+        var height = expanded ? expandedHeight : Math.Min(S(42) + Padding.Vertical, area.Height);
         // Reserve expansion space so typing near the bottom never moves the caret.
-        var left = Math.Clamp(_anchor.X - width / 2, area.Left, area.Right - width);
-        var top = Math.Clamp(_anchor.Y - S(21), area.Top, area.Bottom - (_dragged ? height : Math.Min(S(382), area.Height)));
+        var left = Math.Clamp(_anchor.X - idleWidth / 2, area.Left, area.Right - width);
+        var top = Math.Clamp(_anchor.Y - S(21), area.Top, area.Bottom - (_dragged ? height : expandedHeight));
         var bounds = new Rectangle(left, top, width, height);
         if (Bounds != bounds) Bounds = bounds;
         if (changeRows) _layout.ResumeLayout(true);
     }
 
-    private void CancelPreviewDelay()
-    {
-        _previewDelay.Stop();
-        if (_clickedFile == null) return;
-        _clickedFile = null;
-        _standalonePreview?.DiscardPreparedFile();
-    }
+    private void CancelPreviewDelay() => _previewDelay.Stop();
 
-    private void QueueStandalonePreview()
-    {
-        CancelPreviewDelay();
-        if (UseDialog || _detectingDialog || _dialogDetectionFailed || Selected is not { IsFolder: false } file) return;
-        if (Control.ModifierKeys.HasFlag(Keys.Control)) { LocateSelected(); return; }
-        if (!FilePreviewPopup.CanPreviewFile(file, out var reason)) { _status.Text = reason; return; }
-        _clickedFile = file;
-        _previewDelay.Start();
-        BeginInvoke(() =>
-        {
-            if (Visible && _clickedFile == file && Selected == file)
-                EnsureStandalonePreview().PrepareFile(file.FullPath, Bounds);
-        });
-    }
+    private void RememberPreviewSearch() =>
+        _returnFromPreview = new(CaptureView(), _searchView, _history.ToArray(), _anchor, _dragged, _showSession);
 
     private void ShowStandalonePreview()
     {
-        _previewDelay.Stop();
-        if (!Visible || Selected is not { } file || file != _clickedFile) { CancelPreviewDelay(); return; }
-        _clickedFile = null;
-        _returnFromPreview = new(CaptureView(), _searchView, _history.ToArray(), _anchor, _dragged, _showSession);
+        CancelPreviewDelay();
+        if (!Visible || UseDialog || _detectingDialog || _dialogDetectionFailed || Selected is not { IsFolder: false } file) return;
+        if (!FilePreviewPopup.CanPreviewFile(file, out var reason)) { _status.Text = reason; return; }
+        RememberPreviewSearch();
         var origin = Bounds;
         EnsureStandalonePreview().ShowFile(file.FullPath, origin);
         Hide();
@@ -245,8 +253,12 @@ public sealed partial class FileSearchPopup
     {
         if (_standalonePreview == null)
         {
-            _standalonePreview = new FilePreviewPopup("返回搜索结果");
-            _standalonePreview.BackRequested += () => RestorePreviewSearch(force: true);
+            _standalonePreview = new FilePreviewPopup("返回搜索结果", _compact ? _preview : null);
+            _standalonePreview.BackRequested += () =>
+            {
+                if (_sidePreview?.IsOpen == true) _sidePreview.Close();
+                else RestorePreviewSearch(force: true);
+            };
             _standalonePreview.OpenRequested += () =>
             {
                 if (_returnFromPreview?.View.Selection is { } path)
@@ -254,6 +266,7 @@ public sealed partial class FileSearchPopup
             };
             _standalonePreview.VisibleChanged += (_, _) =>
             {
+                if (!_standalonePreview.Visible && _standalonePreview.Alongside) { _returnFromPreview = null; return; }
                 if (!_standalonePreview.Visible && !Disposing && !IsDisposed && _returnFromPreview is { } pending)
                     BeginInvoke(() =>
                     {
@@ -299,6 +312,7 @@ public sealed partial class FileSearchPopup
         _standalonePreview!.Hide();
         if (view.Folder != null || view.Page == null)
             _ = SearchAsync(view.Selection, keepRows: view.Folder != null && view.Page != null);
+        if (!_compact && view.Page != null) PreviewSelected();
     }
 
     private void CancelRecentMenu()
@@ -329,7 +343,7 @@ public sealed partial class FileSearchPopup
             }
             folders = await _recentRead;
         }
-        catch (Exception) { folders = []; error = "无法读取 Windows 最近目录"; }
+        catch (Exception) { folders = []; error = "无法读取 最近目录"; }
         if (IsDisposed || revision != _recentRequest || !Visible) return;
         _recentPending = false;
         PopulateRecentFolders(folders);
@@ -365,7 +379,7 @@ public sealed partial class FileSearchPopup
             menu.Items.Add(new RecentFolderRow(["最近目录", "上一级", "上两级"], Font, _recentNameFont, size, S(18), header: true));
             AddFolderRows(folders, size);
             AddFolderRows(_olderFolders, size);
-            if (folders.Count == 0) menu.Items.Add(new ToolStripMenuItem("Windows 暂无最近目录") { Enabled = false });
+            if (folders.Count == 0) menu.Items.Add(new ToolStripMenuItem("暂无最近目录") { Enabled = false });
         }
         finally { menu.ResumeLayout(true); }
     }

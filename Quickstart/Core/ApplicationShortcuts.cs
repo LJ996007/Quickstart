@@ -4,7 +4,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using System.Text;
 
-/// <summary>Application launchers supplement Everything's name-sorted first page.</summary>
+/// <summary>Application launchers supplement the first page of smart search results.</summary>
 internal static class ApplicationShortcuts
 {
     private static readonly object CacheLock = new();
@@ -78,12 +78,12 @@ internal static class ApplicationShortcuts
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
     private class ShellLink { }
 
-    private static string ReadTarget(string path)
+    internal static string ReadTarget(string path, long? knownWriteTicks = null)
     {
         object? link = null;
         try
         {
-            var stamp = File.GetLastWriteTimeUtc(path).Ticks;
+            var stamp = knownWriteTicks ?? File.GetLastWriteTimeUtc(path).Ticks;
             lock (CacheLock)
                 if (Targets.TryGetValue(path, out var hit) && hit.Stamp == stamp) return hit.Target;
             link = new ShellLink();

@@ -30,6 +30,9 @@ static class SearchChecks
         var query = EverythingIpcProtocol.BuildQuery(0x1234567812345678, 73, "中文 ext:docx", 100, 14);
         Check(BitConverter.ToUInt32(query, 0) == 0x12345678 && BitConverter.ToUInt32(query, 4) == 73, "HWND/reply layout");
         Check(BitConverter.ToUInt32(query, 12) == 100 && BitConverter.ToUInt32(query, 24) == 14, "Paging/sort layout");
+        var window = EverythingIpcProtocol.BuildQuery(1, 2, "项目", 0, 14, EverythingIpcProtocol.RankingWindow);
+        Check(BitConverter.ToUInt32(window, 16) == EverythingIpcProtocol.RankingWindow &&
+            BitConverter.ToUInt32(query, 16) == EverythingIpcProtocol.PageSize, "Ranking changed normal IPC page size");
         Check(Encoding.Unicode.GetString(query, 28, query.Length - 30) == "中文 ext:docx", "Unicode query");
         const string path = @"C:\资料\测试 文档.docx";
         var name = Encoding.Unicode.GetBytes(path + '\0');
@@ -96,7 +99,7 @@ static class SearchChecks
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
         ProtocolChecks(); MouseChecks();
-        AppPaths.SetRootForTests(Path.Combine(Path.GetTempPath(), "Quickstart-search-check-" + Guid.NewGuid()));
+        AppPaths.SetRootForTests(Path.GetFullPath(Path.Combine("artifacts/debug/checks/search-check/config", Guid.NewGuid().ToString("N"))));
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         using var host = new Form { ShowInTaskbar = false, Opacity = 0, Size = new Size(1, 1) };
@@ -119,6 +122,15 @@ static class SearchChecks
                 }
                 var folders = await client.SearchAsync(executable, "folder: Quickstart", 0, 14, timeout.Token);
                 Check(folders.Items.Count > 0 && folders.Items.All(i => i.IsFolder), "Live folder query");
+                var sample = page.Items.First(i => Path.GetDirectoryName(i.FullPath)?.Length > 3);
+                var parent = Path.GetFileName(Path.GetDirectoryName(sample.FullPath));
+                var terms = new FileSearchTerms($"{parent} {sample.Name}");
+                if (terms.IsPlain)
+                {
+                    var across = await client.SearchAsync(executable, terms.EverythingQuery(1), 0, 14, timeout.Token);
+                    Check(across.Total > 0 && across.Items.All(item => !item.IsFolder && terms.MatchesLocal(item.Name, item.FullPath)),
+                        "Multi-word path search dropped the file filter or ignored a keyword");
+                }
                 var empty = await client.SearchAsync(executable, "Quickstart-no-such-file-" + Guid.NewGuid(), 0, 1, timeout.Token);
                 Check(empty.Total == 0 && empty.Items.Count == 0, "Empty result");
                 using var cancel = new CancellationTokenSource();
@@ -146,6 +158,33 @@ static class SearchChecks
                 using var bitmap = new Bitmap(popup.Width, popup.Height);
                 popup.DrawToBitmap(bitmap, new Rectangle(Point.Empty, popup.Size));
                 bitmap.Save(Path.Combine(folder, "search-popup.png"));
+                var queryBox = (TextBox)Field(popup, "_query");
+                var sort = (ComboBox)Field(popup, "_sort");
+                Check(sort.Text == "智能排序", "Smart sort should be the default");
+                async Task<FileSearchPage> WaitResults()
+                {
+                    while (Field(popup, "_page") == null) await Task.Delay(20, timeout.Token);
+                    return (FileSearchPage)Field(popup, "_page");
+                }
+                queryBox.Text = "Quickstart";
+                var first = await WaitResults();
+                Check(first.Items.Count == Math.Min(first.Total, EverythingIpcProtocol.PageSize), "Smart page size changed");
+                var firstWindow = Field(popup, "_rankedWindow");
+                if (first.Total > EverythingIpcProtocol.PageSize)
+                {
+                    ((Button)Field(popup, "_next")).PerformClick();
+                    var next = await WaitResults();
+                    Check(next.Offset == EverythingIpcProtocol.PageSize && ReferenceEquals(firstWindow, Field(popup, "_rankedWindow"))
+                        && !first.Items.Intersect(next.Items).Any(), "Smart paging queried again or duplicated results");
+                    ((Button)Field(popup, "_previous")).PerformClick();
+                    Check((await WaitResults()).HasSameContents(first), "Smart first page changed after going back");
+                }
+                sort.SelectedIndex = 3;
+                var byName = await WaitResults();
+                Check(sort.Text == "名称排序" && Field(popup, "_rankedWindow") == null &&
+                    byName.HasSameContents(await client.SearchAsync(executable, "Quickstart", 0, 1, timeout.Token)),
+                    "Explicit name sort was re-ranked");
+                Console.WriteLine("PASS smart sort, stable page boundaries, Back and native name sort.");
                 popup.Hide();
                 popup.ShowSearch("");
                 Check(list.Items.Count == 0 && !((Button)Field(popup, "_next")).Enabled, "Old query leaked into empty search");

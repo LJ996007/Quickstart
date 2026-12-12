@@ -150,6 +150,13 @@ class ReturnChecks
             var cell=row.SubItems[0].Bounds;
             var click=new MouseEventArgs(MouseButtons.Left,1,cell.Left+8,cell.Top+cell.Height/2,0);
             if(middle) Call(list,"OnMouseClick",click); else Call(host,"OnResultClick",list,click);
+            if(!baseline)
+            {
+                var pane=Field<OfficePreviewPane>(host,"_preview");
+                Check(host.Visible && list.Visible && pane.Visible && pane.FindForm()!=host,"Click hid the list or embedded the preview");
+                list.Focus();
+                Call(host,"ProcessCmdKey",new Message(),Keys.Space);
+            }
             await Until(()=>!host.Visible && Field<Form?>(host,middle?"_standalonePreview":"_previewPopup") is {Visible:true},"Preview did not open");
             var popup=Field<Form>(host,middle?"_standalonePreview":"_previewPopup");
             if(pass==2) File.WriteAllText(changed,"# 已增加");

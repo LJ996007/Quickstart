@@ -3,6 +3,7 @@ import { mkdir, copyFile, readFile, writeFile, readdir } from 'node:fs/promises'
 import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
+import { excelFormatPatch } from './excel-format-patch.mjs';
 const root = new URL('./', import.meta.url);
 const hashes = {};
 await mkdir(new URL('wwwroot/vendor/', root), { recursive: true });
@@ -14,7 +15,8 @@ for (const kind of ['docx', 'excel']) {
     if (ext === 'js') {
       // Resolve all dependencies into offline browser modules.
       await build({ entryPoints: [fileURLToPath(source)], outfile: fileURLToPath(destination), bundle: true,
-        format: 'esm', platform: 'browser', target: 'chrome110', minify: true, legalComments: 'inline' });
+        format: 'esm', platform: 'browser', target: 'chrome110', minify: true, legalComments: 'inline',
+        plugins: kind === 'excel' ? [excelFormatPatch] : [] });
     } else if (kind === 'docx') {
       await writeFile(destination, '.docx-wrapper { min-height: 100%; box-sizing: border-box; }\n');
     } else await copyFile(source, destination);

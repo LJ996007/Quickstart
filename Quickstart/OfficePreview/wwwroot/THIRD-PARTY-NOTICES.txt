@@ -2,7 +2,8 @@ Quickstart Office Preview — third-party notices
 
 Offline modules: docx-preview 0.4.1 (vue-office's DOCX engine), JSZip 3.10.1,
 and @js-preview/excel 1.7.14 from https://github.com/501351981/vue-office. Bundled with esbuild; the
-application adds a read-only copy adapter without altering the upstream grid.
+application adds a read-only copy adapter and uses the bundled SheetJS formatter
+for cached formula results.
 PDF rendering is supplied by the separately installed Microsoft WebView2 Runtime.
 Markdown uses marked 18.1.2 and DOMPurify 3.4.17; their licenses are included in vendor/DEPENDENCY-LICENSES.txt.
 

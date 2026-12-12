@@ -1,6 +1,5 @@
 namespace Quickstart.UI;
 
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Quickstart.Core;
 using Quickstart.Models;
@@ -15,7 +14,7 @@ public sealed partial class FileSearchPopup : Form
     private readonly ComboBox _filter = new FileSearchComboBox { AccessibleName = "文件类型" };
     private readonly ComboBox _sort = new FileSearchComboBox { AccessibleName = "排序方式" };
     private readonly ListView _results = new FileSearchListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
-        MultiSelect = false, HideSelection = false, ShowItemToolTips = false, BorderStyle = BorderStyle.None,
+        MultiSelect = false, HideSelection = false, ShowItemToolTips = true, BorderStyle = BorderStyle.None,
         OwnerDraw = true, HeaderStyle = ColumnHeaderStyle.Nonclickable, BackColor = UiTheme.Card, ForeColor = UiTheme.TextPrimary };
     private readonly Label _status = new() { Dock = DockStyle.Fill, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly Button _previous = new() { Text = "上一页", AutoSize = true, Enabled = false };
@@ -26,11 +25,14 @@ public sealed partial class FileSearchPopup : Form
     private readonly Button _up = new FileSearchIconButton(FileSearchGlyph.Up, "上一级（Alt+上箭头）");
     private readonly Button _returnToSearch = new() { Text = "搜索结果", AutoSize = true };
     private readonly TextBox _location = new() { Dock = DockStyle.Fill, ReadOnly = true, AccessibleName = "当前文件夹" };
-    private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 150 };
+    private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 55 };
     private readonly SearchResultIcons? _shellIcons;
+    private readonly Dictionary<string, string> _displayNames = new(StringComparer.Ordinal);
+    private (int Width, Font? Font) _nameMetrics;
     private readonly ImageList _icons = new() { ColorDepth = ColorDepth.Depth32Bit, ImageSize = new Size(20, 20) };
     private readonly ContextMenuStrip _menu = new();
-    private readonly OfficePreviewPane? _preview;
+    private readonly OfficePreviewPane _preview = new() { Dock = DockStyle.Fill, Margin = Padding.Empty };
+    private readonly ResultPreview? _sidePreview;
     private readonly SplitContainer _split = new() { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1, BackColor = UiTheme.BorderSubtle };
     private readonly CheckBox _previewEnabled = new() { Text = "预览", Checked = true, Appearance = Appearance.Button,
         FlatStyle = FlatStyle.Flat, TextAlign = ContentAlignment.MiddleCenter, AccessibleName = "文件预览" };
@@ -54,10 +56,13 @@ public sealed partial class FileSearchPopup : Form
     private string? _folder;
     private FileSearchPage? _page;
     private FileSearchResult[] _promoted = [];
+    private FileSearchPage? _rankedWindow;
+    private FileSearchRanking? _ranking;
     private readonly Stack<SearchView> _history = new();
     private SearchView? _searchView;
     private sealed record SearchView(string? Folder, string Query, int Filter, int Sort, uint Offset,
-        string? Selection, FileSearchPage? Page, FileSearchResult[] Promoted, ListViewport Scroll);
+        string? Selection, FileSearchPage? Page, FileSearchResult[] Promoted, ListViewport Scroll,
+        FileSearchPage? RankedWindow, FileSearchRanking? Ranking);
     private readonly CheckBox _dialogMode = new() { AutoSize = true, Dock = DockStyle.Fill, Visible = false };
     private FileDialogTarget? _dialogTarget;
     private bool _detectingDialog;
@@ -93,7 +98,7 @@ public sealed partial class FileSearchPopup : Form
         TopMost = false;
         KeyPreview = true;
         _filter.Items.AddRange(["全部", "文件", "文件夹"]);
-        _sort.Items.AddRange(["名称排序", "最近修改", "文件最大"]);
+        _sort.Items.AddRange(["智能排序", "最近修改", "文件最大", "名称排序"]);
         _filter.SelectedIndex = _sort.SelectedIndex = 0;
         foreach (var row in new[] { _header, _top, _navigation, _footer })
         {
@@ -163,9 +168,8 @@ public sealed partial class FileSearchPopup : Form
         _split.Panel1.Controls.Add(_results);
         if (!_compact)
         {
-            _preview = new OfficePreviewPane { Dock = DockStyle.Fill, Margin = Padding.Empty };
-            _split.Panel2.Controls.Add(_preview);
             _preview.OpenRequested += (_, _) => RunAction(OpenSelected);
+            _split.Panel2.Controls.Add(_preview);
             _preview.EscapeRequested += (_, _) => Hide();
         }
         _split.Panel1.BackColor = _split.Panel2.BackColor = UiTheme.Card;
@@ -173,6 +177,9 @@ public sealed partial class FileSearchPopup : Form
         _layout.Controls.Add(_split, 0, 4);
         _layout.Controls.Add(_footer, 0, 5);
         Controls.Add(_layout);
+        if (_compact)
+            _sidePreview = new ResultPreview(this, _results, EnsureStandalonePreview(), _status,
+                _ => RememberPreviewSearch(), ShowStandalonePreview);
         _results.Columns.Add("名称", 250);
         _results.Columns.Add("所在文件夹", 330);
         _results.Columns.Add("大小", 85);
@@ -183,8 +190,17 @@ public sealed partial class FileSearchPopup : Form
         _results.DrawItem += DrawResultRow;
         _results.DrawSubItem += DrawResultSubItem;
         _results.ColumnWidthChanging += (_, e) => { e.Cancel = true; e.NewWidth = _results.Columns[e.ColumnIndex].Width; };
-        _query.CompositionChanged += (_, _) => ScheduleSearch();
-        _query.TextChanged += (_, _) => ScheduleSearch();
+        _query.CompositionChanged += (_, _) => ScheduleSearch(committed: !_query.Composing);
+        var previousText = _query.Text;
+        _query.TextChanged += (_, _) =>
+        {
+            var text = _query.Text;
+            // Paste and whole-query replacements need no pause for the next keystroke.
+            var batch = text.Length > 1 && (text.Length > previousText.Length + 1 ||
+                !text.StartsWith(previousText, StringComparison.Ordinal) && !previousText.StartsWith(text, StringComparison.Ordinal));
+            previousText = text;
+            ScheduleSearch(committed: batch);
+        };
         _filter.SelectedIndexChanged += (_, _) => ScheduleSearch();
         _sort.SelectedIndexChanged += (_, _) => ScheduleSearch();
         _debounce.Tick += async (_, _) => { _debounce.Stop(); await SearchAsync(); };
@@ -209,9 +225,9 @@ public sealed partial class FileSearchPopup : Form
             });
         };
         _results.MouseClick += (_, e) => { if (e.Button != MouseButtons.Left || _results.GetItemAt(e.X, e.Y) == null) return;
-            if (_compact) QueueStandalonePreview(); else PreviewSelected(); };
-        _results.KeyUp += (_, e) => { if (!_compact && e.KeyCode is (Keys.Up or Keys.Down or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown)) PreviewSelected(); };
-        _previewDelay.Tick += (_, _) => { if (_compact) ShowStandalonePreview(); else PreviewSelected(); };
+            if (_compact && ModifierKeys.HasFlag(Keys.Control)) RunAction(LocateSelected); else PreviewSelected(); };
+        _results.KeyUp += (_, e) => { if (e.KeyCode is Keys.Up or Keys.Down or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown) PreviewSelected(); };
+        _previewDelay.Tick += (_, _) => PreviewSelected();
         _previewEnabled.CheckedChanged += (_, _) => UpdatePreviewLayout();
         _dialogMode.CheckedChanged += (_, _) => UpdatePreviewLayout();
         _query.KeyDown += (_, e) =>
@@ -219,6 +235,7 @@ public sealed partial class FileSearchPopup : Form
             if (!_query.Composing && e.KeyCode == Keys.Down && _results.Items.Count > 0)
             {
                 _results.Focus(); _results.Items[0].Selected = true; _results.Items[0].Focused = true;
+                PreviewSelected();
                 e.SuppressKeyPress = true;
             }
         };
@@ -226,7 +243,7 @@ public sealed partial class FileSearchPopup : Form
         AddMenu("打开所在位置（Ctrl+Enter）", LocateSelected);
         AddMenu("复制完整路径（Ctrl+C）", CopySelectedPath);
         AddMenu("加入 Quickstart 收藏", AddSelectedFavorite);
-        AddMenu("在资源管理器中打开", () => { if (Selected is { IsFolder: true } folder) OpenFolderInExplorer(folder.FullPath); });
+        AddMenu(ExternalFolderLabel, () => { if (Selected is { IsFolder: true } folder) OpenExternalFolder(folder.FullPath); });
         _results.ContextMenuStrip = _menu;
         _menu.Opening += (_, e) =>
         {
@@ -234,11 +251,12 @@ public sealed partial class FileSearchPopup : Form
             _menu.Items[0].Text = UseDialog ? "跳转到此目录（Enter）" : Selected?.IsFolder == true ? "进入文件夹（Enter）" : "打开（Enter）";
             _menu.Items[1].Text = UseDialog ? "跳转到所在目录（Ctrl+Enter）" : "打开所在位置（Ctrl+Enter）";
             _menu.Items[4].Visible = !UseDialog && Selected?.IsFolder == true;
+            _menu.Items[4].Text = ExternalFolderLabel;
         };
         _results.MouseDown += (_, e) =>
         {
-            if (_compact && e.Button == MouseButtons.Left && e.Clicks > 1) CancelPreviewDelay();
             if (e.Button != MouseButtons.Right) return;
+            _sidePreview?.Reset();
             _results.SelectedItems.Clear();
             var item = _results.GetItemAt(e.X, e.Y);
             if (item != null) item.Selected = true;
@@ -255,10 +273,11 @@ public sealed partial class FileSearchPopup : Form
         FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
         VisibleChanged += (_, _) =>
         {
-            if (Visible) return;
+            if (Visible || Disposing || IsDisposed) return;
             _debounce.Stop(); _searchCts?.Cancel(); _revision++;
             _dialogProbe?.Cancel();
-            CancelPreviewDelay(); _preview?.Clear();
+            CancelPreviewDelay();
+            if (_sidePreview != null) _sidePreview.Reset(); else _preview.Clear();
         };
         if (_compact) ConfigureMiddleSearch();
         foreach (var panel in new[] { _navigation, _header, _footer, _top, _layout }) panel.ResumeLayout(false);
@@ -385,9 +404,23 @@ public sealed partial class FileSearchPopup : Form
             bounds.X += S(30);
             bounds.Width = Math.Max(0, bounds.Width - S(30));
         }
-        TextRenderer.DrawText(graphics, item.SubItems[column].Text, Font, bounds,
+        if (bounds.Width <= 0) return;
+        var text = item.SubItems[column].Text;
+        if (column == 0)
+        {
+            if (_nameMetrics != (bounds.Width, Font))
+            {
+                _nameMetrics = (bounds.Width, Font);
+                _displayNames.Clear();
+            }
+            if (!_displayNames.TryGetValue(text, out var label))
+                _displayNames[text] = label = FolderPathLabel.Compact(text, Font, bounds.Width, preferPrefix: true);
+            text = label;
+        }
+        TextRenderer.DrawText(graphics, text, Font, bounds,
             item.Selected ? UiTheme.AccentText : column == 0 ? UiTheme.TextPrimary : UiTheme.TextSecondary,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine |
+            (column == 0 ? TextFormatFlags.NoPadding : TextFormatFlags.EndEllipsis));
         if (column == 0 && item.Focused && _results.Focused && ShowFocusCues)
             ControlPaint.DrawFocusRectangle(graphics, Rectangle.Inflate(cell, -1, -1));
     }
@@ -479,27 +512,33 @@ public sealed partial class FileSearchPopup : Form
     private bool CanPreview => Visible && !_split.Panel2Collapsed && _previewEnabled.Checked && !UseDialog && !_detectingDialog && !_dialogDetectionFailed;
 
     internal Task WarmPreviewIfPreviouslyUsedAsync() => _previewEnabled.Checked
-        ? _preview?.WarmUpIfPreviouslyUsedAsync() ?? Task.CompletedTask : Task.CompletedTask;
+        ? _preview.WarmUpIfPreviouslyUsedAsync() : Task.CompletedTask;
 
     private void SchedulePreview()
     {
         _previewDelay.Stop();
         if (CanPreview && Selected is { IsFolder: false } file)
         {
-            if (_preview?.SelectFile(file.FullPath) == true) _previewDelay.Start();
+            if (_preview.SelectFile(file.FullPath)) _previewDelay.Start();
         }
-        else _preview?.Clear();
+        else _preview.Clear();
     }
 
     private void PreviewSelected()
     {
         _previewDelay.Stop();
-        if (CanPreview && Selected is { IsFolder: false } file) _ = _preview?.PreviewAsync(file.FullPath);
-        else _preview?.Clear();
+        if (_sidePreview != null)
+        {
+            if (!UseDialog && !_detectingDialog && !_dialogDetectionFailed) _sidePreview.Show(Selected);
+            return;
+        }
+        if (CanPreview && Selected is { IsFolder: false } file) _ = _preview.PreviewAsync(file.FullPath);
+        else _preview.Clear();
     }
 
     private void UpdatePreviewLayout()
     {
+        if (_compact && UseDialog) _sidePreview?.Reset();
         if (!_layoutReady || _adjustingLayout || _compact) return;
         _adjustingLayout = true;
         try
@@ -517,10 +556,10 @@ public sealed partial class FileSearchPopup : Form
             _previewEnabled.BackColor = _previewEnabled.Checked ? UiTheme.SelectionFill : UiTheme.Surface;
             _previewEnabled.ForeColor = _previewEnabled.Checked ? UiTheme.AccentText : UiTheme.TextSecondary;
             _toolTip.SetToolTip(_previewEnabled, _split.Width < S(840) ? "窗口加宽后显示预览" : "显示文件预览");
-            if (collapse) { _previewDelay.Stop(); _preview?.Clear(); }
+            if (collapse) { _previewDelay.Stop(); _preview.Clear(); }
             else if (CanPreview)
             {
-                _ = _preview?.WarmUpAsync();
+                _ = _preview.WarmUpAsync();
                 if (wasCollapsed) SchedulePreview();
             }
             ResizeColumns();
@@ -533,14 +572,15 @@ public sealed partial class FileSearchPopup : Form
         if (_results.Columns.Count != 4 || (_compact && !_results.Visible)) return;
         var scale = DeviceDpi / 96d;
         int S(int value) => (int)Math.Round(value * scale);
-        var width = Math.Max(S(280), _results.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2);
+        var width = Math.Max(0, _results.ClientSize.Width - SystemInformation.VerticalScrollBarWidth - 2);
         void SetWidth(int column, int value) { if (_results.Columns[column].Width != value) _results.Columns[column].Width = value; }
-        SetWidth(2, S(80));
-        SetWidth(3, S(145));
-        var remaining = width - S(225);
-        var showParent = _folder == null && remaining >= S(360);
-        SetWidth(0, showParent ? Math.Max(S(200), (int)(remaining * .55)) : remaining);
-        SetWidth(1, showParent ? remaining - _results.Columns[0].Width : 0);
+        var size = width >= S(440) ? S(68) : 0;
+        var modified = width >= S(680) ? S(136) : 0;
+        var parent = _folder == null && width >= S(500) ? Math.Min(S(250), width / 5) : 0;
+        SetWidth(0, width - size - modified - parent);
+        SetWidth(1, parent);
+        SetWidth(2, size);
+        SetWidth(3, modified);
         var iconSize = Math.Clamp(S(30), 16, 96);
         if (_icons.ImageSize.Width != iconSize)
         {
@@ -564,6 +604,7 @@ public sealed partial class FileSearchPopup : Form
 
     private void ShowSearchCore(string query, IntPtr sourceWindow, bool detectDialog, string? initialFolder)
     {
+        SearchUsage.Refresh();
         if (sourceWindow == IntPtr.Zero) sourceWindow = FileDialogNavigator.CaptureForegroundWindow();
         var session = ++_showSession;
         _dialogProbe?.Cancel();
@@ -581,7 +622,7 @@ public sealed partial class FileSearchPopup : Form
         _page = null;
         _history.Clear();
         _searchView = null;
-        _promoted = [];
+        ResetRanking();
         _query.Text = query;
         _filter.SelectedIndex = 0;
         _offset = 0;
@@ -604,8 +645,8 @@ public sealed partial class FileSearchPopup : Form
         WindowActivator.TryForceForeground(Handle);
         _query.Focus();
         _query.SelectAll();
-        if (initialFolder == null && !string.IsNullOrWhiteSpace(query)) _debounce.Start();
         if (initialFolder == null) _status.Text = string.IsNullOrWhiteSpace(query) ? "输入关键词开始搜索" : "正在搜索…";
+        if (initialFolder == null && !string.IsNullOrWhiteSpace(query)) _ = SearchAsync();
         if (_detectingDialog) _ = DetectDialogAsync(sourceWindow, session, _dialogProbe.Token);
         else UpdatePreviewLayout();
     }
@@ -656,15 +697,20 @@ public sealed partial class FileSearchPopup : Form
         }
     }
 
-    private string EffectiveQuery => _filter.SelectedIndex switch
+    private string EffectiveQuery => new FileSearchTerms(_query.Text).EverythingQuery(_filter.SelectedIndex);
+
+    private void ResetRanking()
     {
-        1 => $"file: <{_query.Text.Trim()}>",
-        2 => $"folder: <{_query.Text.Trim()}>",
-        _ => _query.Text.Trim()
-    };
+        _ranking = null;
+        _rankedWindow = null;
+        _promoted = [];
+    }
 
     private SearchView CaptureView() => new(_folder, _query.Text, _filter.SelectedIndex, _sort.SelectedIndex,
-        _offset, Selected?.FullPath, _page, _promoted, ListViewport.Capture(_results));
+        _offset, Selected?.FullPath, _page, _promoted, ListViewport.Capture(_results), _rankedWindow, _ranking);
+
+    private string ExternalFolderLabel => _config.Config.DefaultOpenWith == OpenWith.RustyFiles
+        ? "在 RustyFiles 中打开" : "在资源管理器中打开";
 
     private void UpdateNavigation()
     {
@@ -676,7 +722,7 @@ public sealed partial class FileSearchPopup : Form
         _location.Text = _folder ?? "";
         _query.CueText = browsing ? "筛选当前文件夹" : _compact ? "搜索应用、文件或文件夹" : "搜索本机文件、文件夹（支持 Everything 搜索语法）";
         _query.AccessibleName = browsing ? "筛选当前文件夹" : "搜索本机文件、文件夹";
-        _external.Text = browsing ? "在资源管理器中打开" : "在 Everything 中打开";
+        _external.Text = browsing ? ExternalFolderLabel : "在 Everything 中打开";
         _layout.RowStyles[3].Height = browsing ? S(48) : 0;
         if (!_compact) StyleTextButton(_external);
         if (_compact) FitMiddleSearch();
@@ -691,7 +737,7 @@ public sealed partial class FileSearchPopup : Form
         if (_folder == null) _searchView = current;
         _history.Push(current);
         _changing = true;
-        _promoted = [];
+        ResetRanking();
         _folder = folder;
         _query.Clear();
         _filter.SelectedIndex = 0;
@@ -721,6 +767,8 @@ public sealed partial class FileSearchPopup : Form
     {
         _changing = true;
         _promoted = view.Promoted;
+        _ranking = view.Ranking;
+        _rankedWindow = view.RankedWindow;
         _folder = view.Folder;
         _query.Text = view.Query;
         _filter.SelectedIndex = view.Filter;
@@ -756,20 +804,30 @@ public sealed partial class FileSearchPopup : Form
         await RestoreViewAsync(view);
     }
 
-    private void CancelPendingSearch()
+    private void CancelPendingSearch(bool clearRows = true)
     {
         _debounce.Stop();
         _searchCts?.Cancel();
         _revision++;
         _shellIcons?.NewPage();
         CancelPreviewDelay();
-        _preview?.Clear();
+        if (_sidePreview != null) _sidePreview.Reset(); else _preview.Clear();
         _page = null;
-        if (_results.Items.Count > 0) _results.Items.Clear();
         _previous.Enabled = _next.Enabled = false;
+        if (clearRows) ClearRows();
     }
 
-    private void ScheduleSearch()
+    private void ClearRows()
+    {
+        if (_results.Items.Count > 0)
+        {
+            _results.BeginUpdate();
+            try { _results.Items.Clear(); }
+            finally { _results.EndUpdate(); }
+        }
+    }
+
+    private void ScheduleSearch(bool committed = false)
     {
         if (_changing) return;
         if (_query.Composing)
@@ -780,19 +838,23 @@ public sealed partial class FileSearchPopup : Form
             _revision++;
             return;
         }
-        CancelPendingSearch();
-        _promoted = [];
+        ResetRanking();
         _offset = 0;
         var searching = _folder != null || !string.IsNullOrWhiteSpace(_query.Text);
-        if (Visible && searching) _debounce.Start();
+        if (Visible && searching && committed) _ = SearchAsync();
+        else
+        {
+            CancelPendingSearch();
+            if (Visible && searching) _debounce.Start();
+            if (Visible) _status.Text = _folder != null ? "正在读取文件夹…" : searching ? "正在搜索…" : "输入关键词开始搜索";
+        }
         if (_compact) FitMiddleSearch();
-        if (Visible) _status.Text = _folder != null ? "正在读取文件夹…" : searching ? "正在搜索…" : "输入关键词开始搜索";
     }
 
     private async Task SearchAsync(string? selection = null, bool keepRows = false)
     {
         if (keepRows) _searchCts?.Cancel();
-        else CancelPendingSearch();
+        else CancelPendingSearch(clearRows: false);
         _searchCts?.Dispose();
         var cts = new CancellationTokenSource();
         _searchCts = cts;
@@ -800,11 +862,17 @@ public sealed partial class FileSearchPopup : Form
         if (!keepRows) _status.Text = _folder != null ? "正在读取文件夹…" : "正在搜索…";
         try
         {
+            var terms = new FileSearchTerms(_query.Text);
+            if (_sort.SelectedIndex == 0 && (_folder == null ? terms.IsPlain : terms.Text.Length > 0))
+                _ranking ??= SearchUsage.Snapshot(_config, terms, _folder);
             var sort = _sort.SelectedIndex switch { 1 => 14u, 2 => 6u, _ => 1u };
-            var page = _folder == null
-                ? await SearchIndexAsync(sort, selection, Current, cts.Token)
-                : await LocalFolderBrowser.ReadAsync(_folder, _query.Text.Trim(), _filter.SelectedIndex,
-                    _offset, sort, cts.Token, selection);
+            var pending = _folder == null
+                ? SearchIndexAsync(sort, selection, Current, cts.Token)
+                : LocalFolderBrowser.ReadAsync(_folder, terms.Text, _filter.SelectedIndex,
+                    _offset, sort, cts.Token, selection, ranking: _ranking);
+            // Start IPC before touching the native list. Cached pages can be swapped in one paint.
+            if (!keepRows && !pending.IsCompletedSuccessfully) ClearRows();
+            var page = await pending;
             if (!Current()) return;
             if (keepRows && page.HasSameContents(_page)) return;
             var scroll = keepRows ? ListViewport.Capture(_results) : default;
@@ -830,6 +898,7 @@ public sealed partial class FileSearchPopup : Form
     private void ShowPage(FileSearchPage page, string? selection = null)
     {
         _shellIcons?.NewPage();
+        _displayNames.Clear();
         _results.BeginUpdate();
         try
         {
@@ -843,7 +912,7 @@ public sealed partial class FileSearchPopup : Form
             }
             var rows = items.Select(result =>
             {
-                var item = new ListViewItem(result.Name) { Tag = result };
+                var item = new ListViewItem(result.Name) { Tag = result, ToolTipText = result.Name + "\n" + (Path.GetDirectoryName(result.FullPath) ?? result.FullPath) };
                 if (!_compact) item.ImageKey = EnsureResultIcon(result);
                 item.SubItems.Add(Path.GetDirectoryName(result.FullPath) ?? result.FullPath);
                 item.SubItems.Add(result.IsFolder ? "文件夹" : FormatSize(result.Size));
@@ -855,6 +924,7 @@ public sealed partial class FileSearchPopup : Form
         }
         finally { _results.EndUpdate(); }
         _page = page;
+        if (!UseDialog) _sidePreview?.WarmFor(page);
         _offset = page.Offset;
         _previous.Enabled = _offset > 0;
         _next.Enabled = (ulong)_offset + (uint)page.Items.Count < page.Total && page.Items.Count > 0;
@@ -929,17 +999,14 @@ public sealed partial class FileSearchPopup : Form
         if (_dialogDetectionFailed) { _status.Text = _dialogDetectionError ?? "未能完成对话框识别，请关闭后重新呼出搜索。"; return; }
         if (Selected is not { } result) return;
         if (UseDialog) { _ = NavigateFolderAsync(result.IsFolder ? result.FullPath : Path.GetDirectoryName(result.FullPath) ?? ""); return; }
-        // Windows file names cannot contain quotes; Explorer's /select syntax needs a quoted single argument.
-        using var process = Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{result.FullPath}\"") { UseShellExecute = true });
+        ProcessLauncher.OpenFileManager(result.FullPath, _config.Config.DefaultOpenWith, selectItem: true);
         Hide();
     }
 
-    private void OpenFolderInExplorer(string folder)
+    private void OpenExternalFolder(string folder)
     {
         if (!Directory.Exists(folder)) throw new DirectoryNotFoundException("文件夹已移动、删除或无法访问。");
-        var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = true };
-        start.ArgumentList.Add(folder);
-        using var process = Process.Start(start);
+        ProcessLauncher.OpenFileManager(folder, _config.Config.DefaultOpenWith, selectItem: false);
         _config.RecordRecentFolder(folder);
         var favorite = _config.Config.Entries.FirstOrDefault(e => e.Type == EntryType.Folder &&
             string.Equals(FolderDirectoryService.NormalizePath(e.Path), FolderDirectoryService.NormalizePath(folder), StringComparison.OrdinalIgnoreCase));
@@ -982,7 +1049,7 @@ public sealed partial class FileSearchPopup : Form
     {
         try
         {
-            if (_folder != null) { OpenFolderInExplorer(_folder); return; }
+            if (_folder != null) { OpenExternalFolder(_folder); return; }
             if (string.IsNullOrWhiteSpace(_query.Text)) return;
             var path = _config.Config.EverythingPath;
             if (!File.Exists(path)) path = await Task.Run(() => EverythingDetector.Detect()) ?? "";
@@ -994,15 +1061,21 @@ public sealed partial class FileSearchPopup : Form
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         if (_query.Focused && _query.Composing) return base.ProcessCmdKey(ref msg, keyData);
-        if (keyData == Keys.Escape) { Hide(); return true; }
+        if (keyData == Keys.Escape)
+        {
+            if (_sidePreview?.IsOpen == true) _sidePreview.Close(); else Hide();
+            return true;
+        }
         if (keyData == (Keys.Control | Keys.L)) { _query.Focus(); _query.SelectAll(); return true; }
         if (keyData == (Keys.Alt | Keys.Left) || (keyData == Keys.Back && _results.Focused))
         { _ = GoBackAsync(); return true; }
         if (keyData == (Keys.Alt | Keys.Up)) { _ = GoUpAsync(); return true; }
         // Let the browser/PDF viewer handle text copy, selection and document navigation.
-        if (_preview?.HasPreviewFocus == true) return base.ProcessCmdKey(ref msg, keyData);
+        if (_preview.HasPreviewFocus) return base.ProcessCmdKey(ref msg, keyData);
+        if (keyData == Keys.Space && _results.Focused && !UseDialog) { ShowStandalonePreview(); return true; }
         if (keyData == Keys.F5)
         {
+            ResetRanking();
             if (_folder != null || !string.IsNullOrWhiteSpace(_query.Text)) _ = SearchAsync(Selected?.FullPath);
             return true;
         }
@@ -1021,7 +1094,7 @@ public sealed partial class FileSearchPopup : Form
             _shellIcons?.Dispose();
             _debounce.Dispose(); _client.Dispose(); _menu.Dispose(); _icons.Dispose(); _toolTip.Dispose();
             _standalonePreview?.Dispose(); _recentMenu?.Dispose(); _recentNameFont?.Dispose();
-            _previewDelay.Dispose(); _preview?.Dispose();
+            _previewDelay.Dispose();
         }
         base.Dispose(disposing);
     }

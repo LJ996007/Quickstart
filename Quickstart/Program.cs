@@ -95,6 +95,7 @@ static class Program
         _ = uiDispatcher.Handle;
         using var recentDocuments = new RecentDocumentRecorder(uiDispatcher);
         OfficePreviewPane.FilePreviewed += recentDocuments.Record;
+        OfficePreviewPane.FilePreviewed += SearchUsage.RecordPreview;
         var mouseHook = new GlobalMouseHook();
         using var doubleCtrl = new DoubleCtrlGesture();
         using var searchBarHotKey = new GlobalHotKey();
@@ -507,6 +508,7 @@ static class Program
         Application.ApplicationExit += (_, _) =>
         {
             OfficePreviewPane.FilePreviewed -= recentDocuments.Record;
+            OfficePreviewPane.FilePreviewed -= SearchUsage.RecordPreview;
             DisplayEnvironmentWatcher.Stop();
             gestureMoveTimer.Stop();
             gestureMoveTimer.Dispose();
@@ -541,6 +543,7 @@ static class Program
                     switch (popupPrewarmPhase++)
                     {
                         case 0:
+                            SearchUsage.Refresh();
                             if (configManager.Config.MiddleClickEnabled || !string.IsNullOrWhiteSpace(configManager.Config.SearchBarHotKey))
                                 PopupWarmup.CreateHiddenHandles(EnsureMiddleClickPopup());
                             break;
@@ -559,6 +562,7 @@ static class Program
                         default:
                             popupPrewarmTimer.Stop();
                             if (fileSearchPopup is { IsDisposed: false }) _ = fileSearchPopup.WarmPreviewIfPreviouslyUsedAsync();
+                            if (middleClickPopup is { IsDisposed: false }) _ = middleClickPopup.WarmPreviewIfPreviouslyUsedAsync();
                             Perf($"popup-prewarm-done; visible={Application.OpenForms.Cast<Form>().Count(form => form.Visible)}");
                             break;
                     }

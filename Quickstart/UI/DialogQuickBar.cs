@@ -172,7 +172,7 @@ public sealed class DialogQuickBar : Form
         var layout = DialogQuickBarLayout.Calculate(dialog, work, DeviceDpi, _expanded);
         // The companion follows its dialog every 150ms. Unchanged placement must
         // not rewrite labels/columns or trigger native layout and repaint work.
-        if (_appliedLayout == layout && _layoutDpi == DeviceDpi) return;
+        if (_appliedLayout == layout && _layoutDpi == DeviceDpi && Bounds == layout.Bounds) return;
         var width = layout.Bounds.Width;
         var height = layout.Bounds.Height;
         var inputOffset = layout.InputOffset;

@@ -286,7 +286,7 @@ static class FileSearchNavigationChecks
         await Until(() => Folder(popup) == root && Items(popup).Length == 4, "Folder activation did not show its direct children");
         Check(popup.Visible, "Folder activation hid the plugin");
         var recentReader = typeof(FileSearchPopup).Assembly.GetType("Quickstart.Core.WindowsRecentFolders")!;
-        var recent = await ((Task<IReadOnlyList<FolderDirectory>>)recentReader.GetMethod("ReadAsync")!.Invoke(null, null)!).WaitAsync(TimeSpan.FromSeconds(20));
+        var recent = await ((Task<IReadOnlyList<FolderDirectory>>)recentReader.GetMethod("ReadAsync")!.Invoke(Activator.CreateInstance(recentReader), null)!).WaitAsync(TimeSpan.FromSeconds(20));
         Check(recent.Count <= 20 && recent.Select(f => f.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() == recent.Count &&
             recent.All(f => Path.IsPathFullyQualified(f.Path)), "Windows recent folders are invalid or duplicated");
         Console.WriteLine($"PASS Windows recent folders: read {recent.Count} unique directory entries.");
@@ -338,6 +338,10 @@ static class FileSearchNavigationChecks
         var folderMenu = MenuLabels(popup);
         Check(folderMenu[0].Contains("进入") && folderMenu.Any(label => label.Contains("资源管理器")),
             "Folder menu does not separate internal navigation from Explorer");
+        var previousManager = settings.Config.DefaultOpenWith;
+        settings.Config.DefaultOpenWith = OpenWith.RustyFiles;
+        Check(MenuLabels(popup).Contains("在 RustyFiles 中打开"), "Folder menu did not pick up RustyFiles");
+        settings.Config.DefaultOpenWith = previousManager;
         Select(popup, textFile);
         Check(MenuLabels(popup)[0].Contains("打开"), "File menu no longer offers normal open");
         Console.WriteLine("PASS folder activation: direct children, reset filter, path, context menu and navigation-button Enter routing.");

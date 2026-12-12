@@ -8,9 +8,10 @@ internal readonly record struct DialogQuickBarLayout(Rectangle Bounds, int Input
         int S(int value) => (int)Math.Round(value * dpi / 96d);
         var width = Math.Min(work.Width, Math.Min(dialog.Width, S(640)));
         var compactHeight = Math.Min(work.Height, S(108));
-        var x = Math.Clamp(dialog.Left + S(16), work.Left, work.Right - width);
+        var centeredLeft = dialog.Left + (dialog.Width - width) / 2;
+        var x = Math.Clamp(centeredLeft, work.Left, work.Right - width);
         // Anchor using ONLY the compact bar's height. Expanding must never move the input.
-        var anchor = Math.Clamp(dialog.Bottom + S(4), work.Top, work.Bottom - compactHeight);
+        var anchor = Math.Clamp(dialog.Bottom, work.Top, work.Bottom - compactHeight);
         var above = anchor - work.Top;
         var below = work.Bottom - anchor - compactHeight;
         var desired = S(218);

@@ -2,7 +2,7 @@
 
 ![Platform](https://img.shields.io/badge/platform-Windows-blue)
 ![.NET](https://img.shields.io/badge/.NET-10.0-purple)
-![Version](https://img.shields.io/badge/version-1.0.29-green)
+![Version](https://img.shields.io/badge/version-1.0.30-green)
 ![License](https://img.shields.io/github/license/LJ996007/Quickstart)
 ![Release](https://img.shields.io/github/v/release/LJ996007/Quickstart)
 
@@ -10,7 +10,7 @@ Quickstart 是一个常驻系统托盘 / 菜单栏的快捷启动与效率工具
 
 它不只是收藏夹：把**常用路径、网页、固定文本**收在一起，再用**右键拖动手势**在任意窗口秒级呼出。Windows 版还把 **AI 动作、Everything 搜索、截图 OCR、剪贴板历史、粘贴为纯文本** 接进同一套左滑手势里，尽量少点几下就能干完事。
 
-当前主线版本：**Windows 1.0.29**（.NET 10 / WinForms）。
+当前主线版本：**Windows 1.0.30**（.NET 10 / WinForms）。
 
 ---
 
@@ -35,7 +35,7 @@ Quickstart 是一个常驻系统托盘 / 菜单栏的快捷启动与效率工具
 - **全局快捷键**（设置里配置，例如 `Ctrl+Shift+Space`；留空禁用）。
 - **搜索条快捷键**：默认单独轻按两次 Ctrl，与中键呼出同一个搜索条。在设置 → 快捷启动 → 搜索条中输入组合键可自定义，留空禁用，填写“双击 Ctrl”恢复默认。点击“最近目录”查看三级路径。
 - **本地文件搜索快捷键**：默认 `Ctrl+Alt+Space`；若默认组合被占用，依次尝试 `Ctrl+Shift+Space`、`Ctrl+Alt+F`，成功后保存并提示实际组合。在设置 → 快捷启动中可修改或留空禁用，自定义组合不会自动替换。快捷键冲突不影响中键面板、托盘菜单和对话框底栏。
-- **鼠标中键单击**：在光标附近打开圆角搜索条，可拖动「最近目录」左边的点阵握柄移动窗口。输入关键词后，同一窗口显示实时结果；普通名称优先显示匹配的应用快捷方式。按 ↓ 选择、Enter 打开，单击支持的文件可独立预览并返回原结果。可在条内查看最近目录；再次按中键、Esc 或点击外部收起搜索。
+- **鼠标中键单击**：在光标附近打开圆角搜索条，可拖动「最近目录」左边的点阵握柄移动窗口。输入关键词后，同一窗口显示实时结果和匹配的应用快捷方式。按 ↓ 选择、Enter 打开。单击文件打开独立预览窗口，可用 ↑ / ↓ 连续预览。按空格单独显示预览。按 Esc 先收起预览，再按一次关闭搜索。
 - **右键拖动手势**（可开关，可调触发距离与垂直容差）：
   - **向右拖** → 快捷启动主弹窗（收藏 / 最近 / 剪贴板历史）
   - **向左拖** → 动作面板（AI Prompt、Skill、工具），或配置为直接 Everything 搜索选中文本
@@ -100,14 +100,16 @@ Quickstart 是一个常驻系统托盘 / 菜单栏的快捷启动与效率工具
 
 设置里可将「向左动作」改成：**不弹面板，松手直接 Everything 搜索**。
 
-**内置本地搜索**：按 `Ctrl+Alt+Space`、点主面板底部放大镜，或在主面板/轮盘中按 `Ctrl+F`；托盘菜单和中键面板也提供入口。搜索结果直接显示在 Quickstart，支持文件/文件夹筛选、名称/最近修改/大小排序、每页 100 条和 Everything 搜索语法。
+**内置本地搜索**：按 `Ctrl+Alt+Space`、点主面板底部放大镜，或在主面板/轮盘中按 `Ctrl+F`；托盘菜单和中键面板也提供入口。支持文件或文件夹筛选，每页 100 条。默认智能排序，普通关键词按最近修改时间分批取回候选，每 500 项内综合文件名、最近打开和预览、常用程度及所在目录排序。可切换为按名称、最近修改或大小排序。
+
+输入「北航 评分」可匹配「北航」文件夹里的「评分表.xlsx」，词序不限。轮盘目录勾选「含子目录」后可跨层查找。输入项目编号也能匹配项目目录下的文件，年份后的三位流水号同时匹配前补零的四位写法。使用引号、通配符、ext: 或其他 Everything 语法时保留原表达式。
 
 - `↑ / ↓` 选择结果，`Enter` 打开，`Ctrl+Enter` 定位，结果列表中 `Ctrl+C` 复制完整路径；右键可加入收藏。
 - `Ctrl+L` 聚焦搜索框，`F5` 重试，`Esc` 关闭；可点「在 Everything 中打开」切回完整 Everything 界面。
 - 需要安装支持 IPC 的 Everything 1.4.1+ 客户端（非 Lite 版），未运行时会尝试后台启动。仅运行 Everything 服务不够；无需开启 HTTP 服务或额外安装 SDK DLL。
 - 搜索依赖本机 Everything 索引，Quickstart 不自建磁盘索引。
 
-**文件快速预览**：在内置搜索结果中单击 DOCX、XLSX、XLS、PDF、MD/Markdown 或 PNG/JPG/JPEG/GIF/BMP/WebP/ICO，右侧直接预览；双击或 Enter 仍用默认程序打开。Word 可选中文字复制，也可复制全文；Excel 支持选中单元格/拖选区域后 Ctrl+C，以及复制当前工作表；文字型 PDF 可选中文字后 Ctrl+C。Markdown 支持排版和文字复制（支持本地引用图片）；图片支持适应窗口/原始大小切换及复制图片。右上角「预览」可收起面板。预览在本机完成，需要 WebView2 Runtime；第一版不支持旧 DOC/WPS/PPT、扫描件 OCR 和超过 64 MB 的文件。复杂排版以原文件为准，Excel 不重新计算公式。开发与验证见 [预览模块说明](Quickstart/OfficePreview/README.md)。
+**文件快速预览**：在内置搜索结果中单击 DOCX、XLSX、XLS、PDF、MD/Markdown 或 PNG/JPG/JPEG/GIF/BMP/WebP/ICO，列表旁直接预览。中键、双 Ctrl 和轮盘目录会打开可独立移动、缩放和置顶的预览窗口。列表中的 ↑ / ↓ 切换文件，手动调整过的预览位置和尺寸会保留。按空格单独显示当前预览，点击最大化按钮可铺满屏幕工作区。点左上角返回列表，双击文件或按 Enter 用默认程序打开。Word 可选中文字复制，也可复制全文；Excel 支持选中单元格/拖选区域后 Ctrl+C，以及复制当前工作表；文字型 PDF 可选中文字后 Ctrl+C。Markdown 支持排版和文字复制（支持本地引用图片）；图片支持适应窗口/原始大小切换及复制图片。右上角「预览」可收起面板。预览在本机完成，需要 WebView2 Runtime；第一版不支持旧 DOC/WPS/PPT、扫描件 OCR 和超过 64 MB 的文件。复杂排版以原文件为准，Excel 不重新计算公式。开发与验证见 [预览模块说明](Quickstart/OfficePreview/README.md)。
 
 **打开／保存对话框目录助手**：文件对话框出现时，底部自动显示目录小条，不抢走文件名输入焦点。底部四个按钮按最近使用顺序展示目录；空搜索展示最近目录，点击“☆ 收藏”才展开收藏。输入关键词后展示 Everything 文件夹搜索结果，单击结果或按 Enter 跳转。完整目录路径可直接输入并按 Enter。也可用本地搜索快捷键聚焦该小条。
 
@@ -241,7 +243,7 @@ artifacts/
 
 ## 版本与发布
 
-- 当前 Windows 程序版本见 `Quickstart/Quickstart.csproj` 的 `<Version>`（现为 **1.0.29**）。
+- 当前 Windows 程序版本见 `Quickstart/Quickstart.csproj` 的 `<Version>`（现为 **1.0.30**）。
 - 应用内「程序信息」页展示 `AppReleaseNotes` 中的更新列表。
 - **Debug 不升版本号**：日常编译、测试、修 bug 都先记到 `docs/UNRELEASED.md`，不改 `<Version>`。
 - **需要发版时**：运行 `bump-version.cmd`，会把 `UNRELEASED.md` 的全部条目汇总成新版本说明，更新 csproj / 安装脚本 / README，然后重置变更池。

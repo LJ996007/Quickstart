@@ -10,7 +10,8 @@ public sealed record FileDialogTarget(IntPtr Window, uint ProcessId, bool IsWps,
 {
     internal int[] FileNameRuntimeId { get; init; } = [];
     internal IntPtr FileNameWindow { get; init; }
-    public string Description => $"{(IsWps ? "WPS " : "")}{(IsSave ? "保存" : "打开")}对话框";
+    internal bool IsRustyFiles { get; init; }
+    public string Description => IsRustyFiles ? "RustyFiles 文件选择框" : $"{(IsWps ? "WPS " : "")}{(IsSave ? "保存" : "打开")}对话框";
 }
 
 /// <summary>
@@ -18,7 +19,7 @@ public sealed record FileDialogTarget(IntPtr Window, uint ProcessId, bool IsWps,
 /// UIA calls run on MTA workers, never in the mouse hook or the WinForms message pump.
 /// WPS's Qt picker is identified by file controls or its known Kcfd picker structure.
 /// </summary>
-public static class FileDialogNavigator
+public static partial class FileDialogNavigator
 {
     private static readonly SemaphoreSlim AutomationGate = new(1, 1);
     public static Action<string>? NavigationDiagnostic { get; set; }
@@ -61,6 +62,13 @@ public static class FileDialogNavigator
         {
             GetWindowThreadProcessId(source, out var pid);
             using var process = Process.GetProcessById((int)pid);
+            if (IsRustyFilesWindow(process, name.ToString()))
+            {
+                // RustyFiles owns both the manager and picker in one process. Its dialog
+                // provider disables the calling window and sets it as the picker's owner.
+                var owner = GetWindow(source, 4); // GW_OWNER
+                return owner != IntPtr.Zero && GetProcessId(owner) != pid && !IsWindowEnabled(owner);
+            }
             if (!WpsProcesses.Contains(process.ProcessName)) return false;
             // Some WPS Qt pickers paint their title without exposing a native caption.
             // Admit only the Qt window class for that case; Detect still requires the
@@ -83,7 +91,10 @@ public static class FileDialogNavigator
     public static bool TryGetBounds(FileDialogTarget target, out Rectangle bounds)
     {
         bounds = Rectangle.Empty;
-        if (!IsLiveWindow(target) || IsIconic(target.Window) || !GetWindowRect(target.Window, out var rect)) return false;
+        if (!IsLiveWindow(target) || IsIconic(target.Window)) return false;
+        // DWM returns the visible frame in screen pixels, excluding invisible resize borders.
+        if (DwmGetWindowAttribute(target.Window, 9, out var rect, Marshal.SizeOf<NativeRect>()) != 0
+            && !GetWindowRect(target.Window, out rect)) return false;
         bounds = Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom);
         return bounds.Width > 0 && bounds.Height > 0;
     }
@@ -105,6 +116,13 @@ public static class FileDialogNavigator
         var wps = WpsProcesses.Contains(process.ProcessName);
         var className = new StringBuilder(256);
         GetClassName(source, className, className.Capacity);
+        if (IsRustyFilesWindow(process, className.ToString()))
+        {
+            var root = AutomationElement.FromHandle(source);
+            var pickerName = RustyPickerNameField(root);
+            return pickerName == null ? null : new(source, pid, false, false, root.Current.Name)
+                { IsRustyFiles = true, FileNameRuntimeId = pickerName.GetRuntimeId() };
+        }
         if (!wps && className.ToString() != "#32770") return null;
         if (className.ToString() == "#32770")
         {
@@ -201,6 +219,7 @@ public static class FileDialogNavigator
         var navigationClock = Stopwatch.StartNew();
         void Trace(string stage) => NavigationDiagnostic?.Invoke($"Navigation {navigationClock.ElapsedMilliseconds}ms: {stage}");
         token.ThrowIfCancellationRequested();
+        if (target.IsRustyFiles) return NavigateRustyPicker(target, directory, token);
         if (!target.IsWps && IsNativeFileNameTarget(target))
             return NavigateNative(target, directory, token, Trace);
         Trace("root");
@@ -690,7 +709,9 @@ public static class FileDialogNavigator
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int length);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint flags);
     [DllImport("user32.dll")] private static extern IntPtr GetLastActivePopup(IntPtr window);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out NativeRect rect, int size);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
     [StructLayout(LayoutKind.Sequential)] private struct NativeRect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr window);

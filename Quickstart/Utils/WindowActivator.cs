@@ -149,7 +149,7 @@ internal static class WindowActivator
         }
     }
 
-    private static bool IsForegroundRoot(IntPtr hwnd)
+    internal static bool IsForegroundRoot(IntPtr hwnd)
     {
         var foreground = GetForegroundWindow();
         if (foreground == IntPtr.Zero)

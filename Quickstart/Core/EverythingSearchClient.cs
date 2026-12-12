@@ -14,8 +14,8 @@ public sealed class EverythingSearchClient : NativeWindow, IDisposable
     public EverythingSearchClient() => CreateHandle(new CreateParams { Caption = "Quickstart.Everything.Replies" });
 
     public Task<FileSearchPage> SearchAsync(string executable, string query, uint offset, uint sort,
-        CancellationToken token, Action<int>? retrying = null)
-        => ExecuteWithRetryAsync(ct => SearchOnceAsync(executable, query, offset, sort, ct), token, retrying,
+        CancellationToken token, Action<int>? retrying = null, int limit = EverythingIpcProtocol.PageSize)
+        => ExecuteWithRetryAsync(ct => SearchOnceAsync(executable, query, offset, sort, ct, limit), token, retrying,
             TimeSpan.FromMilliseconds(500));
 
     // Keep the policy separate from native IPC so timeout/cancellation paths can be
@@ -46,7 +46,7 @@ public sealed class EverythingSearchClient : NativeWindow, IDisposable
     }
 
     private async Task<FileSearchPage> SearchOnceAsync(string executable, string query, uint offset, uint sort,
-        CancellationToken token)
+        CancellationToken token, int limit)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -54,7 +54,7 @@ public sealed class EverythingSearchClient : NativeWindow, IDisposable
         var ct = timeout.Token;
         var id = ++_nextId;
         var replyWindow = Handle;
-        var bytes = EverythingIpcProtocol.BuildQuery(replyWindow.ToInt64(), id, query, offset, sort);
+        var bytes = EverythingIpcProtocol.BuildQuery(replyWindow.ToInt64(), id, query, offset, sort, limit);
         var completion = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending.Add(id, completion);
         try
@@ -88,7 +88,7 @@ public sealed class EverythingSearchClient : NativeWindow, IDisposable
             }
             finally { _sendGate.Release(); }
             var reply = await completion.Task.WaitAsync(ct);
-            return EverythingIpcProtocol.ParseResults(reply);
+            return EverythingIpcProtocol.ParseResults(reply, limit);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {

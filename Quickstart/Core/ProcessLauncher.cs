@@ -39,7 +39,7 @@ public sealed class ProcessLauncher(ConfigManager configManager)
 
         if (entry.Type == EntryType.File)
         {
-            OpenFile(entry.Path);
+            if (OpenFile(entry.Path)) configManager.RecordFolderBrowserUse(entry.Path);
             return;
         }
 
@@ -59,6 +59,10 @@ public sealed class ProcessLauncher(ConfigManager configManager)
         configManager.RecordRecentFolder(entry.Path);
         switch (openWith)
         {
+            case OpenWith.RustyFiles:
+                if (!RustyFilesLauncher.TryOpen(entry.Path))
+                    OpenInExplorer(entry.Path);
+                break;
             case OpenWith.TotalCommander:
                 if (!string.IsNullOrEmpty(config.TotalCommanderPath) && File.Exists(config.TotalCommanderPath))
                 {
@@ -249,30 +253,39 @@ public sealed class ProcessLauncher(ConfigManager configManager)
     {
         try
         {
-            if (Directory.Exists(path))
-            {
-                WindowActivator.AllowAnyForeground();
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "explorer.exe",
-                    Arguments = $"\"{path}\"",
-                    UseShellExecute = false
-                });
-                WindowActivator.BringToFrontAsync(seedProcess: null, windowClass: "CabinetWClass");
-            }
-            else if (File.Exists(path))
-            {
-                WindowActivator.AllowAnyForeground();
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "explorer.exe",
-                    Arguments = $"/select,\"{path}\"",
-                    UseShellExecute = false
-                });
-                WindowActivator.BringToFrontAsync(seedProcess: null, windowClass: "CabinetWClass");
-            }
+            bool isFile = File.Exists(path);
+            if (!isFile && !Directory.Exists(path)) return;
+            OpenFileManager(path, OpenWith.Explorer, selectItem: isFile);
+            WindowActivator.BringToFrontAsync(seedProcess: null, windowClass: "CabinetWClass");
         }
         catch { }
+    }
+
+    internal void OpenRecentItem(WindowsRecentItem item, bool selectItem = false)
+    {
+        if (configManager.Config.DefaultOpenWith == OpenWith.RustyFiles)
+        {
+            var target = !item.IsDirectory && item.DisplayPath == item.LaunchPath
+                ? WindowsRecentFolders.ReadShortcutTarget(item.LaunchPath) : item.DisplayPath;
+            if (target.Length > 0 && (selectItem || Directory.Exists(target))
+                && RustyFilesLauncher.TryOpen(target, selectItem))
+                return;
+        }
+        if (selectItem) OpenInExplorer(item.DisplayPath);
+        else OpenFile(item.LaunchPath);
+    }
+
+    internal static void OpenFileManager(string path, OpenWith manager, bool selectItem)
+    {
+        if (manager == OpenWith.RustyFiles && RustyFilesLauncher.TryOpen(path, selectItem)) return;
+
+        WindowActivator.AllowAnyForeground();
+        var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
+        if (selectItem)
+            start.Arguments = $"/select,\"{path}\"";
+        else
+            start.ArgumentList.Add(path);
+        using var process = Process.Start(start);
     }
 
     public static void OpenUrl(string url)
@@ -288,7 +301,7 @@ public sealed class ProcessLauncher(ConfigManager configManager)
         catch { }
     }
 
-    private static void OpenFile(string path)
+    private static bool OpenFile(string path)
     {
         try
         {
@@ -297,7 +310,8 @@ public sealed class ProcessLauncher(ConfigManager configManager)
                 FileName = path,
                 UseShellExecute = true
             });
+            return true;
         }
-        catch { }
+        catch { return false; }
     }
 }

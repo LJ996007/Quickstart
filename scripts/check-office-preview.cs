@@ -57,11 +57,56 @@ static class PreviewChecks
         }
     }
 
+    static async Task CheckSheetTabOverflow(WebView2 web)
+    {
+        const string menu = "document.querySelector('.x-spreadsheet-bottombar > .x-spreadsheet-menu')";
+        Check(await Js(web, $"((m) => m.scrollWidth > m.clientWidth && m.lastElementChild.offsetTop === m.children[1].offsetTop)({menu})") == "true",
+            "Worksheet tabs did not overflow in one row");
+        async Task<(double x, double y)> PointOn(string expression)
+        {
+            using var bounds = JsonDocument.Parse(await Js(web,
+                $"((e) => {{ const r=e.getBoundingClientRect(); return [r.left+r.width/2,r.top+r.height/2]; }})({expression})"));
+            return (bounds.RootElement[0].GetDouble(), bounds.RootElement[1].GetDouble());
+        }
+        // Copy status can resize the WebView. Wait for the workbook to refit before sending input.
+        await UntilJs(web, $$"""
+            (() => { const menu = {{menu}}; const r = menu.getBoundingClientRect();
+            const target = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            return menu.contains(target); })()
+            """, "Worksheet tab wheel target is outside the visible menu");
+        var (x, y) = await PointOn(menu);
+        await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",
+            JsonSerializer.Serialize(new { type = "mouseWheel", x, y, deltaX = 0, deltaY = 4000 }));
+        await UntilJs(web, $"((m) => m.scrollLeft > 0 && m.scrollWidth-m.clientWidth-m.scrollLeft < 2)({menu})",
+            "Wheeling over worksheet tabs did not reveal the final sheet");
+        (x, y) = await PointOn(menu + ".lastElementChild");
+        await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",
+            JsonSerializer.Serialize(new { type = "mousePressed", x, y, button = "left", clickCount = 1 }));
+        await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",
+            JsonSerializer.Serialize(new { type = "mouseReleased", x, y, button = "left", clickCount = 1 }));
+        await Js(web, "window.quickstartCopy(true)");
+        await Until(() => Clipboard.GetText().Trim() == "核验数据 20", "Clicking the last visible tab did not activate its worksheet");
+    }
+
     static async Task CheckStandalone(string root, string docx, Form owner)
     {
         var type = typeof(OfficePreviewPane).Assembly.GetType("Quickstart.UI.FilePreviewPopup")!;
         using var window = (Form)Activator.CreateInstance(type)!;
         var pane = Field<OfficePreviewPane>(window, "_pane");
+        var layout = type.GetMethod("BesideBounds", BindingFlags.NonPublic | BindingFlags.Static)!;
+        foreach (var work in new[] { new Rectangle(0, 0, 1536, 912), new Rectangle(-1920, 40, 1920, 1040) })
+        {
+            var wanted = new Size(1080, 900);
+            foreach (int listLeft in new[] { work.Left + 20, work.Right - 720 })
+            {
+                var listBox = new Rectangle(listLeft, work.Top + 180, 700, 500);
+                Rectangle BoundsFor(int readable) => (Rectangle)layout.Invoke(null, [listBox, work, wanted, 10, readable])!;
+                var initial = BoundsFor(640);
+                Check(work.Contains(initial) && !initial.IntersectsWith(listBox) && initial.Height == wanted.Height,
+                    "The initial preview should use free space on either side and its own height");
+                Check(BoundsFor(0).Size == wanted, "A manual preview size was constrained by the list");
+            }
+        }
         void ShowFile(string path) => type.GetMethod("ShowFile")!.Invoke(window, [path, owner.Bounds]);
         ShowFile(docx);
         await Until(() => Field<bool>(pane, "_ready"), "Standalone DOCX did not render");
@@ -104,6 +149,9 @@ static class PreviewChecks
         await Until(() => Field<bool>(pane, "_ready"), "Standalone XLSX did not render");
         Check(!loading.Visible, "Loading message still covers the rendered workbook");
         Check(window.Size == manualSize, "Opening another file lost the manual size");
+        await Js(web, "window.quickstartCopy(true)");
+        await Until(() => Clipboard.ContainsText() && Clipboard.GetText().Contains("报价得分\t27.80\t27.98"),
+            "Standalone XLSX copy did not use the formula cells' number format");
         using var point = JsonDocument.Parse(await Js(web, """
             (()=>{const grid=document.querySelector('.x-spreadsheet-overlayer');
             const zoom=Number(document.querySelector('.vue-office-excel').style.zoom)||1;
@@ -118,6 +166,10 @@ static class PreviewChecks
         await UntilJs(web, "!document.querySelector('#selection-copy').hidden", "Selecting a cell did not show the floating copy button");
         await Js(web, "document.querySelector('#selection-copy').click()");
         await Until(() => Clipboard.GetText() == "中文测试", "Floating copy did not write plain cell text");
+        await CheckSheetTabOverflow(web);
+        ShowFile(Path.Combine(root, "预览 测试.xlsm"));
+        await Until(() => Field<OfficePreviewDocument?>(pane, "_document")?.Kind == "xlsm" && Field<bool>(pane, "_ready"), "Standalone XLSM did not render");
+        await CheckSheetTabOverflow(web);
         ShowFile(Path.Combine(root, "文字 PDF.pdf"));
         await Until(() => web.Source?.Fragment == "#view=FitH" && !loading.Visible, "Standalone PDF did not display at fit-to-width");
         window.Hide();
@@ -195,6 +247,8 @@ static class PreviewChecks
             }
             Check(browser.Visible, "Return to the directory before selecting another row");
             var row = list.Items.Cast<ListViewItem>().Single(item => item.Text == name);
+            row.Focused = row.Selected = true;
+            row.EnsureVisible();
             var bounds = row.SubItems[0].Bounds;
             type.GetMethod("OnResultClick", Private)!.Invoke(browser, [list,
                 new MouseEventArgs(MouseButtons.Left, 1, bounds.Left + 4, bounds.Top + bounds.Height / 2, 0)]);
@@ -206,30 +260,51 @@ static class PreviewChecks
                 await Until(() => list.Items.Count == 7, "Folder rows did not load");
                 await Task.Delay(650); // same think time for cold and warm comparisons
                 Check(displayed.Count == 0, "Warmup recorded a preview");
+                (Rectangle List, Rectangle Preview)? manual = null;
                 foreach (var name in new[] { word, excel, "图片.png", "说明.md", word, excel, "预览 测试.xls", "万行表格.xlsx" })
                 {
                     var previousCount = displayed.Count;
                     var clock = Stopwatch.StartNew();
                     Click(name);
-                    await Until(() => !browser.Visible && Field<Form?>(browser, "_previewPopup") is { Visible: true } f &&
-                        Field<string?>(Field<OfficePreviewPane>(f, "_pane"), "_path") == Path.Combine(folder, name), "Wrong file selected");
+                    var pane = Field<OfficePreviewPane>(browser, "_preview");
+                    Check(browser.Visible && pane.Visible && list.Visible && pane.FindForm() == Field<Form>(browser, "_previewPopup") &&
+                        Field<string?>(pane, "_path") == Path.Combine(folder, name), "Selection was deferred or hid the results");
                     var shown = clock.ElapsedMilliseconds;
-                    var pane = Field<OfficePreviewPane>(Field<Form>(browser, "_previewPopup"), "_pane");
                     await Until(() => Field<bool>(pane, "_ready"), name + " did not render", 30000);
+                    if (manual is { } sizes)
+                        Check(pane.FindForm()!.Bounds == sizes.Preview && browser.Bounds == sizes.List,
+                            "New selection reset independent geometry");
                     Check(displayed.Count == previousCount + 1 && displayed[^1] == Path.Combine(folder, name), "Displayed file missing or reported twice: " + name);
                     Console.WriteLine($"PERF {name}: preview selected {shown} ms, content ready {clock.ElapsedMilliseconds} ms");
-                    if (name == "图片.png") Check(Field<Size?>(Field<Form>(browser, "_previewPopup"), "_imagePixels") == new Size(640, 180),
-                        "Preview sizing did not use the renderer's decoded dimensions");
+                    if (name == "图片.png")
+                    {
+                        var enlarged = Field<Form>(browser, "_previewPopup");
+                        await Until(() => enlarged.Visible && Field<Size?>(enlarged, "_imagePixels") == new Size(640, 180),
+                            "Preview sizing did not use the renderer's decoded dimensions");
+                        Field<Button>(pane, "_maximize").PerformClick();
+                        Check(!browser.Visible && enlarged.WindowState == FormWindowState.Maximized, "Independent image maximize failed");
+                        Field<Button>(pane, "_maximize").PerformClick();
+                        Field<Button>(Field<OfficePreviewPane>(enlarged, "_pane"), "_back").PerformClick();
+                    }
+                    if (name == "说明.md")
+                    {
+                        var floating = pane.FindForm()!;
+                        var listBounds = browser.Bounds;
+                        floating.Size = new Size((int)(floating.Width * .9), (int)(floating.Height * .85));
+                        floating.GetType().GetMethod("OnResizeEnd", Private)!.Invoke(floating, [EventArgs.Empty]);
+                        manual = (listBounds, floating.Bounds);
+                    }
                 }
-                var window = Field<Form>(browser, "_previewPopup");
-                var preview = Field<OfficePreviewPane>(window, "_pane");
+                var preview = Field<OfficePreviewPane>(browser, "_preview");
                 var count = displayed.Count;
                 Click(word);
-                type.GetMethod("FlushPreview", Private)!.Invoke(browser, null);
                 var first = preview.PreviewAsync(Path.Combine(folder, word));
                 Check(ReferenceEquals(first, preview.PreviewAsync(Path.Combine(folder, word))), "Duplicate input restarted a pending read");
-                Click(excel);
-                await Until(() => window.Visible && Field<bool>(preview, "_ready") && Field<OfficePreviewDocument>(preview, "_document").Kind == "xlsx",
+                list.Focus();
+                var next = list.Items.Cast<ListViewItem>().Single(item => item.Text == excel);
+                next.Focused = next.Selected = true;
+                typeof(Control).GetMethod("OnKeyUp", Private)!.Invoke(list, [new KeyEventArgs(Keys.Down)]);
+                await Until(() => browser.Visible && Field<bool>(preview, "_ready") && Field<OfficePreviewDocument>(preview, "_document").Kind == "xlsx",
                     "A stale selection replaced the last document");
                 var web = Field<WebView2>(preview, "_web");
                 await Js(web, "window.chrome.webview.postMessage({type:'ready',token:new URLSearchParams(location.search).get('token'),text:''})");
@@ -242,11 +317,10 @@ static class PreviewChecks
                 File.WriteAllText(badPdf, "invalid PDF fixture");
                 await preview.PreviewAsync(badPdf);
                 Check(Field<Label>(preview, "_message").Visible && displayed.Count == count, "Failed previews entered history");
-                window.Hide();
+                browser.Hide();
                 Check(Field<OfficePreviewDocument?>(preview, "_document") == null, "Hidden preview retained the document");
                 Check(web.CoreWebView2.BrowserProcessId == Field<WebView2>(embedded, "_web").CoreWebView2.BrowserProcessId,
                     "The two preview windows did not reuse the warmed browser process");
-                browser.Hide();
                 await search.ShowFolderAsync(folder);
                 var results = Field<ListView>(search, "_results");
                 var item = results.Items.Cast<ListViewItem>().Single(row => row.Text == word);
@@ -328,8 +402,17 @@ static class PreviewChecks
                     if (e.ParameterObjectAsJson.Contains("\"type\":\"error\"")) Console.WriteLine("CONSOLE: " + e.ParameterObjectAsJson);
                 };
                 await diagnosticWeb.CoreWebView2.CallDevToolsProtocolMethodAsync("Runtime.enable", "{}");
+                await diagnosticWeb.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("""
+                    window.previewCanvasText = new Set();
+                    const fillText = CanvasRenderingContext2D.prototype.fillText;
+                    CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+                        window.previewCanvasText.add(String(text));
+                        return fillText.call(this, text, ...args);
+                    };
+                    """);
                 var stopwatch = Stopwatch.StartNew();
-                await pane.PreviewAsync(docx);
+                list.Focus();
+                list.Items[0].Selected = true;
                 await Until(() => Field<bool>(pane, "_ready"), "DOCX did not render: " + Field<Label>(pane, "_message").Text);
                 var web = Field<WebView2>(pane, "_web");
                 CheckCompactHeader(pane);
@@ -341,17 +424,25 @@ static class PreviewChecks
                 var oldDocument = Field<OfficePreviewDocument>(pane, "_document");
                 await using (var image = File.Create(Path.Combine(root, "docx-preview.png")))
                     await web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, image);
-                for (var n = 0; n < 2; n++)
+                foreach (var extension in new[] { "xlsx", "xls", "xlsm" })
                 {
                     stopwatch.Restart();
-                    await pane.PreviewAsync(Path.Combine(root, n == 0 ? "预览 测试.xlsx" : "预览 测试.xls"));
+                    await pane.PreviewAsync(Path.Combine(root, $"预览 测试.{extension}"));
                     await Until(() => Field<bool>(pane, "_ready"), "Excel did not render: " + Field<Label>(pane, "_message").Text);
-                    Console.WriteLine($"PASS {(n == 0 ? "XLSX" : "XLS")} preview: {stopwatch.ElapsedMilliseconds} ms");
+                    Console.WriteLine($"PASS {extension.ToUpperInvariant()} preview: {stopwatch.ElapsedMilliseconds} ms");
                     await Js(web, "window.quickstartCopy(true)");
                     await Until(() => Clipboard.ContainsText() && Clipboard.GetText().Contains("中文测试\t0\t")
-                        && (Clipboard.GetText().Contains("1,234.50") || (n == 1 && Clipboard.GetText().Contains("1234.5"))), "Excel formatting/zero/Chinese copy failed");
+                        && (Clipboard.GetText().Contains("1,234.50") || (extension == "xls" && Clipboard.GetText().Contains("1234.5"))), "Excel formatting/zero/Chinese copy failed");
                     Check(Clipboard.GetText().Contains("合同条款\t2\t2469"), "Cached formula value missing");
-                    await using var image = File.Create(Path.Combine(root, n == 0 ? "xlsx-preview.png" : "xls-preview.png"));
+                    if (extension != "xls")
+                    {
+                        var copied = Clipboard.GetText();
+                        Check(copied.Contains("报价得分\t27.80\t27.98\r\n百分比和千分位\t27.8%\t2,469.50\r\n零值和日期\t-\t2025-12-09\r\n逻辑和文本\tFALSE\t=A1\r\n公式错误\t#DIV/0!"),
+                            $"{extension} formatted formula results missing from copied text:\n{copied}");
+                        Check(await Js(web, "['27.80', '27.98', 'FALSE', '=A1'].every(text => previewCanvasText.has(text))") == "true",
+                            $"{extension} did not draw formatted formula results and literal text");
+                    }
+                    await using var image = File.Create(Path.Combine(root, $"{extension}-preview.png"));
                     await web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, image);
                     // Exercise the real tab click handler, then copy the active sheet.
                     await Js(web, "[...document.querySelectorAll('.x-spreadsheet-bottombar li')].find(e=>e.textContent==='第二页').click()");
@@ -359,6 +450,7 @@ static class PreviewChecks
                     await Until(() => Clipboard.ContainsText() && Clipboard.GetText().Trim() == "第二工作表\r\n切换复制成功", "Active worksheet copy failed");
                     await Js(web, "window.quickstartCopy(false)");
                     await Until(() => Clipboard.ContainsText() && Clipboard.GetText() == "第二工作表", "Selected-cell copy failed");
+                    await CheckSheetTabOverflow(web);
                 }
                 var staleStatus = await Js(web, $"fetch('{oldDocument.ResourcePath}').then(r=>window.staleStatus=r.status)");
                 await Until(() => web.CoreWebView2 != null, "WebView disposed");
@@ -367,7 +459,7 @@ static class PreviewChecks
                 await Js(web, "fetch('https://example.com/').then(r=>window.externalBlocked=r.status===403).catch(()=>window.externalBlocked=true)");
                 await Task.Delay(100);
                 Check(await Js(web, "window.externalBlocked") == "true", "External request not blocked");
-                Console.WriteLine("PASS copy: DOCX, XLSX, XLS; Chinese, zero, formatted number, cached formula; stale token and external requests denied.");
+                Console.WriteLine("PASS copy: DOCX, XLSX, XLS, XLSM; Chinese, zero, formatted number, cached formula; stale token and external requests denied.");
                 var abandoned = pane.PreviewAsync(docx);
                 var latest = pane.PreviewAsync(Path.Combine(root, "预览 测试.xlsx"));
                 await Task.WhenAll(abandoned, latest);

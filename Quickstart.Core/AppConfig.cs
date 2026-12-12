@@ -7,7 +7,8 @@ public enum OpenWith
     TotalCommander,
     Explorer,
     DirectoryOpus,
-    LastUsed
+    LastUsed,
+    RustyFiles
 }
 
 public enum AiPromptTarget

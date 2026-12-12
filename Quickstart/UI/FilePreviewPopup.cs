@@ -12,7 +12,7 @@ internal sealed class FilePreviewPopup : Form
     private const int MinLogicalWidth = 760;
     private const int MinLogicalHeight = 700;
 
-    private readonly OfficePreviewPane _pane = new() { Dock = DockStyle.Fill };
+    private readonly OfficePreviewPane _pane;
     private string? _path;
     private Size? _manualSize;
     private Size? _imagePixels;
@@ -21,6 +21,10 @@ internal sealed class FilePreviewPopup : Form
 
     public event Action? BackRequested;
     public event Action? OpenRequested;
+    internal event Action? SeparateRequested;
+    internal bool Alongside { get; private set; }
+    internal bool Pinned => _pane.Pinned;
+    protected override bool ShowWithoutActivation => Alongside;
 
     internal static bool CanPreviewFile(FileSearchResult file, out string reason)
     {
@@ -31,8 +35,10 @@ internal sealed class FilePreviewPopup : Form
 
     public FilePreviewPopup() : this("返回目录") { }
 
-    internal FilePreviewPopup(string backLabel)
+    internal FilePreviewPopup(string backLabel, OfficePreviewPane? pane = null)
     {
+        _pane = pane ?? new OfficePreviewPane();
+        _pane.Dock = DockStyle.Fill;
         Text = "文件预览";
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -47,10 +53,12 @@ internal sealed class FilePreviewPopup : Form
         Controls.Add(_pane);
         _pane.UseStandaloneToolbar(backLabel);
         _pane.TitleDragRequested += BeginTitleDrag;
+        _pane.MaximizeRequested += (_, _) => ToggleMaximize();
+        Resize += (_, _) => _pane.SetMaximized(WindowState == FormWindowState.Maximized);
         _pane.ImageDecoded += pixels =>
         {
             _imagePixels = pixels;
-            if (Visible && _manualSize == null && _path != null)
+            if (Visible && WindowState == FormWindowState.Normal && _manualSize == null && _path != null)
                 ApplyBounds(_path, _folderBounds);
         };
 
@@ -73,60 +81,50 @@ internal sealed class FilePreviewPopup : Form
         base.SetVisibleCore(value);
         if (!value && wasVisible)
         {
+            Alongside = false;
             _path = null;
             _imagePixels = null;
             _pane.Clear();
         }
     }
 
-    internal Task WarmUpAsync(string path, Rectangle ownerBounds)
+    public void ShowFile(string path, Rectangle folderBounds)
+        => DisplayFile(path, folderBounds, alongside: false);
+
+    internal void ShowBeside(string path, Form list)
     {
-        if (!Visible)
-            PopupWarmup.Run(() =>
-            {
-                ApplyBounds(path, ownerBounds);
-                PopupWarmup.CreateHiddenHandles(this);
-            });
+        DisplayFile(path, list.Bounds, alongside: true);
+        // On a small display both windows may cover the click point. The list must
+        // receive the second click, even when a manually sized preview overlaps it.
+        var pointer = Cursor.Position;
+        var behind = !TopMost && list.Bounds.Contains(pointer) && Bounds.Contains(pointer);
+        SetWindowPos(Handle, behind ? list.Handle : IntPtr.Zero, 0, 0, 0, 0, 0x0013); // no activation/move/resize
+    }
+
+    internal void Detach() => Alongside = false;
+
+    internal Task WarmUpAsync()
+    {
+        if (!IsHandleCreated) PopupWarmup.Run(() => PopupWarmup.CreateHiddenHandles(this));
         return _pane.WarmUpAsync();
     }
 
-    // Start the same preview while the list is still receiving a possible second click.
-    // Never replace a visible (possibly pinned) document before the click is confirmed.
-    internal void PrepareFile(string path, Rectangle ownerBounds)
+    private void DisplayFile(string path, Rectangle folderBounds, bool alongside)
     {
-        if (Visible) return;
-        _path = path;
-        _imagePixels = null;
-        _folderBounds = ownerBounds;
-        PopupWarmup.Run(() =>
-        {
-            ApplyBounds(path, ownerBounds);
-            if (!IsHandleCreated) PopupWarmup.CreateHiddenHandles(this);
-        });
-        _ = _pane.PreviewAsync(path);
-    }
-
-    internal void DiscardPreparedFile()
-    {
-        if (Visible || _path == null) return;
-        _path = null;
-        _imagePixels = null;
-        _pane.Clear();
-    }
-
-    public void ShowFile(string path, Rectangle folderBounds)
-    {
+        Alongside = alongside;
         if (!string.Equals(path, _path, StringComparison.OrdinalIgnoreCase)) _imagePixels = null;
         _path = path;
         _folderBounds = folderBounds;
         Text = Path.GetFileName(path) + " - 文件预览";
-        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-        // Keep a manually arranged preview in place while switching documents.
-        if (!Visible || _manualSize == null) ApplyBounds(path, folderBounds);
+        if (WindowState == FormWindowState.Minimized || (alongside && WindowState == FormWindowState.Maximized))
+            WindowState = FormWindowState.Normal;
+        // Keep a manually arranged window in place, including on a second monitor.
+        if (WindowState == FormWindowState.Normal && (!Visible || _manualSize == null))
+            ApplyBounds(path, folderBounds);
         _ = _pane.PreviewAsync(path);
         if (!Visible) Show();
         _pane.ReportVisibleDocument();
-        Activate();
+        if (!alongside) Activate();
     }
 
     private void ApplyBounds(string path, Rectangle folderBounds)
@@ -153,6 +151,7 @@ internal sealed class FilePreviewPopup : Form
     protected override void OnResizeEnd(EventArgs e)
     {
         base.OnResizeEnd(e);
+        if (WindowState != FormWindowState.Normal) return;
         _manualSize = new Size((int)Math.Round(Width * 96d / DeviceDpi), (int)Math.Round(Height * 96d / DeviceDpi));
     }
 
@@ -165,9 +164,18 @@ internal sealed class FilePreviewPopup : Form
 
     private void BeginTitleDrag(object? sender, MouseEventArgs e)
     {
+        if (e.Button == MouseButtons.Left && e.Clicks == 2) { ToggleMaximize(); return; }
         if (e.Button != MouseButtons.Left || e.Clicks != 1) return;
         ReleaseCapture();
         SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero); // WM_NCLBUTTONDOWN, HTCAPTION
+    }
+
+    private void ToggleMaximize()
+    {
+        if (WindowState == FormWindowState.Maximized) { WindowState = FormWindowState.Normal; return; }
+        if (Alongside) SeparateRequested?.Invoke();
+        MaximizedBounds = Screen.FromControl(this).WorkingArea;
+        WindowState = FormWindowState.Maximized;
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -180,7 +188,7 @@ internal sealed class FilePreviewPopup : Form
     protected override void WndProc(ref Message m)
     {
         base.WndProc(ref m);
-        if (m.Msg != 0x84 || m.Result != (IntPtr)1) return; // WM_NCHITTEST, HTCLIENT
+        if (m.Msg != 0x84 || m.Result != (IntPtr)1 || WindowState == FormWindowState.Maximized) return; // WM_NCHITTEST, HTCLIENT
         var packed = m.LParam.ToInt64();
         var p = PointToClient(new Point(unchecked((short)packed), unchecked((short)(packed >> 16))));
         m.Result = (IntPtr)ResizeHit(p, ClientSize, Padding.Left);
@@ -197,6 +205,7 @@ internal sealed class FilePreviewPopup : Form
     }
 
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam);
 
     private Rectangle ComputeBounds(string path, Rectangle folderBounds)
@@ -212,6 +221,11 @@ internal sealed class FilePreviewPopup : Form
         var size = new Size(
             Math.Clamp(S(wanted.Width), Math.Min(min.Width, available.Width), available.Width),
             Math.Clamp(S(wanted.Height), Math.Min(min.Height, available.Height), available.Height));
+        if (Alongside)
+        {
+            var work = new Rectangle(area.Left + margin, area.Top + margin, available.Width, available.Height);
+            return BesideBounds(folderBounds, work, size, S(10), _manualSize.HasValue ? 0 : S(640));
+        }
         return new Rectangle(
             new Point(
                 Math.Clamp(folderBounds.Left, area.Left + margin, Math.Max(area.Left + margin, area.Right - margin - size.Width)),
@@ -219,12 +233,29 @@ internal sealed class FilePreviewPopup : Form
             size);
     }
 
+    // Tile the initial windows when there's enough room. Never constrain a user's
+    // manual size to the remaining strip beside the list, or tie the two heights together.
+    internal static Rectangle BesideBounds(Rectangle list, Rectangle work, Size wanted, int gap, int readableWidth)
+    {
+        var width = Math.Min(wanted.Width, work.Width);
+        var height = Math.Min(wanted.Height, work.Height);
+        var right = work.Right - list.Right - gap;
+        var left = list.Left - work.Left - gap;
+        var free = Math.Max(left, right);
+        if (readableWidth > 0 && free < width)
+            width = free >= readableWidth ? free : Math.Min(width, Math.Max(readableWidth, work.Width * 55 / 100));
+        var x = right >= width || (left < width && right >= left)
+            ? list.Right + gap : list.Left - gap - width;
+        return new Rectangle(Math.Clamp(x, work.Left, work.Right - width),
+            Math.Clamp(list.Top, work.Top, work.Bottom - height), width, height);
+    }
+
     /// <summary>预览窗默认大小（逻辑像素）：表格偏宽、文档和 PDF 偏高、图片按自身比例。</summary>
     private Size WantedSize(string path, int dpi)
     {
         return Path.GetExtension(path).ToLowerInvariant() switch
         {
-            ".xlsx" or ".xls" => new Size(980, 780),
+            ".xlsx" or ".xlsm" or ".xls" => new Size(1080, 900),
             ".pdf" => new Size(820, 940),
             ".docx" or ".md" or ".markdown" => new Size(780, 940),
             ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp" or ".ico" or ".webp" =>

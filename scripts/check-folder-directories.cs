@@ -10,6 +10,8 @@
 using Quickstart.Core;
 using Quickstart.Models;
 using Quickstart.UI;
+using System.Reflection;
+using System.Text.Json;
 
 static class FolderChecks
 {
@@ -41,9 +43,50 @@ static class FolderChecks
         config.RecordRecentFolder(root);
         config.RecordRecentFolder(@"C:\资料 #100%");
         config.RecordRecentFolder(root.ToUpperInvariant() + "\\");
-        var recent = FolderDirectoryService.GetRecent(config.Config);
+        var history = Path.Combine(root, "folder_history.json");
+        var readDialog = typeof(FolderDirectoryService).GetMethod("GetRecent", BindingFlags.NonPublic | BindingFlags.Static)!;
+        IReadOnlyList<FolderDirectory> ReadDialog(string file) => (IReadOnlyList<FolderDirectory>)readDialog.Invoke(null, [config.Config, file])!;
+        var recent = ReadDialog(history + ".missing");
         Check(recent.Count == 2 && recent[0].Path.Equals(root, StringComparison.OrdinalIgnoreCase), "MRU promotion, case and trailing separator dedup");
         Check(!recent.Any(e => e.Path == fixture), "Files never appear as recent folders");
+        // Use an isolated Windows Recent directory with a real shell shortcut whose name differs from its target.
+        var links = Directory.CreateDirectory(Path.Combine(root, "links")).FullName;
+        var folder = Directory.CreateDirectory(Path.Combine(root, "历史 目录")).FullName;
+        var link = Path.Combine(links, "另一个显示名.lnk");
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell")!)!;
+        dynamic shortcut = shell.CreateShortcut(link);
+        shortcut.TargetPath = folder;
+        shortcut.Save();
+        var now = DateTimeOffset.UtcNow;
+        var visits = Enumerable.Range(0, 24).Select(i => new { path = Path.Combine(root, "记录" + i), last_ms = now.AddMinutes(-i-1).ToUnixTimeMilliseconds() }).ToList();
+        visits.Add(new { path = folder.ToUpperInvariant() + @"\", last_ms = now.AddMinutes(-2).ToUnixTimeMilliseconds() });
+        visits.Add(new { path = "relative", last_ms = now.ToUnixTimeMilliseconds() });
+        File.WriteAllText(history, JsonSerializer.Serialize(visits));
+        File.SetLastWriteTimeUtc(link, now.UtcDateTime);
+        var assembly = typeof(FolderDirectoryService).Assembly;
+        const BindingFlags internals = BindingFlags.Static | BindingFlags.NonPublic;
+        var source = assembly.GetType("Quickstart.Core.RecentHistorySource")!;
+        var candidates = source.GetMethod("ReadCandidates", internals)!.Invoke(null, [links, history]);
+        var service = assembly.GetType("Quickstart.Core.WindowsRecentItemsService")!;
+        var items = ((System.Collections.IEnumerable)service.GetMethod("MergeItems", internals)!.Invoke(null, [candidates])!).Cast<object>().ToList();
+        string DisplayPath(object item) => (string)item.GetType().GetProperty("DisplayPath")!.GetValue(item)!;
+        Check(items.Count == 20 && DisplayPath(items[0]) == folder && items.Skip(1).All(item => !DisplayPath(item).Equals(folder, StringComparison.OrdinalIgnoreCase)),
+            "Classic and radial lists merge the newer Windows folder alias with RustyFiles and preserve the cap");
+        var readerType = assembly.GetType("Quickstart.Core.WindowsRecentFolders")!;
+        var reader = Activator.CreateInstance(readerType, BindingFlags.Instance | BindingFlags.NonPublic, null, [links, history], null)!;
+        IReadOnlyList<FolderDirectory> ReadPage() => ((Task<IReadOnlyList<FolderDirectory>>)readerType.GetMethod("ReadAsync")!.Invoke(reader, null)!).GetAwaiter().GetResult();
+        var first = ReadPage();
+        var second = ReadPage();
+        Check(first.Count == 20 && first[0].Path == folder && second.Count == 5 && first.Concat(second).DistinctBy(e => e.Path, StringComparer.OrdinalIgnoreCase).Count() == 25,
+            "Middle-click pages remain in visit order, unique across both sources and across page boundaries");
+        Check(ReadDialog(history).Any(e => e.Path.Equals(folder, StringComparison.OrdinalIgnoreCase)), "Dialog includes RustyFiles folders");
+        File.WriteAllText(history, "[{");
+        Check(ReadDialog(history).SequenceEqual(recent), "Invalid RustyFiles history must not hide existing directories");
+        var live = (System.Collections.IEnumerable)source.GetMethod("ReadRustyFilesFolders", internals)!.Invoke(null,
+            [source.GetProperty("RustyFilesHistory", internals)!.GetValue(null)])!;
+        var liveItems = Task.Run(() => ((System.Collections.IEnumerable)service.GetMethod("LoadItems", internals)!.Invoke(null, null)!).Cast<object>().ToArray()).GetAwaiter().GetResult();
+        Console.WriteLine($"Live recent panel: {liveItems.Count(item => (bool)item.GetType().GetProperty("IsDirectory")!.GetValue(item)!)} RustyFiles folders among {liveItems.Length} entries.");
+        Console.WriteLine($"RustyFiles local history: {live.Cast<object>().Count()} directory visits; merged-list, pagination and fallback checks passed.");
         using (var editor = new FolderFavoritesForm(config)) { }
         Check(config.Config.Entries.Count == 3, "Opening/canceling editor does not mutate favorites");
         var independentPath = Path.Combine(root, "独立收藏"); Directory.CreateDirectory(independentPath);

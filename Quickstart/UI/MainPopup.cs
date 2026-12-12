@@ -352,7 +352,7 @@ public sealed class MainPopup : Form
             var tooltip = kind switch
             {
                 TabKind.ClipboardHistory => "剪贴板历史",
-                TabKind.RecentItems => "Windows 最近使用的文件和文件夹",
+                TabKind.RecentItems => "最近使用的文件和文件夹",
                 _ => kind.ToString()
             };
             _toolTip.SetToolTip(label, $"{tooltip}\n按住并上下拖动可调整顺序");
@@ -1156,7 +1156,7 @@ public sealed class MainPopup : Form
                 var tooltip = kind switch
                 {
                     TabKind.ClipboardHistory => "剪贴板历史",
-                    TabKind.RecentItems => "Windows 最近使用的文件和文件夹",
+                    TabKind.RecentItems => "最近使用的文件和文件夹",
                     _ => kind.ToString()
                 };
                 _toolTip.SetToolTip(label, $"{tooltip}\n按住并上下拖动可调整顺序");
@@ -1481,8 +1481,8 @@ public sealed class MainPopup : Form
             open.Click += (_, _) => OpenSelectedEntry();
             menu.Items.Add(open);
 
-            var locate = new ToolStripMenuItem("在资源管理器中定位");
-            locate.Click += (_, _) => ProcessLauncher.OpenInExplorer(recent.DisplayPath);
+            var locate = new ToolStripMenuItem("打开所在位置");
+            locate.Click += (_, _) => _launcher.OpenRecentItem(recent, selectItem: true);
             menu.Items.Add(locate);
             return menu;
         }
@@ -1512,6 +1512,10 @@ public sealed class MainPopup : Form
                     var openDopus = new ToolStripMenuItem("用 Directory Opus 打开");
                     openDopus.Click += (_, _) => OpenSelectedEntry(OpenWith.DirectoryOpus);
                     menu.Items.Add(openDopus);
+
+                    var openRusty = new ToolStripMenuItem("用 RustyFiles 打开");
+                    openRusty.Click += (_, _) => OpenSelectedEntry(OpenWith.RustyFiles);
+                    menu.Items.Add(openRusty);
                 }
 
                 menu.Items.Add(new ToolStripSeparator());
@@ -1526,11 +1530,11 @@ public sealed class MainPopup : Form
 
                 menu.Items.Add(new ToolStripSeparator());
 
-                var locateItem = new ToolStripMenuItem("在资源管理器中定位");
+                var locateItem = new ToolStripMenuItem("打开所在位置");
                 locateItem.Click += (_, _) =>
                 {
                     var selected = GetSelectedEntry();
-                    if (selected != null) ProcessLauncher.OpenInExplorer(selected.Path);
+                    if (selected != null) LocatePath(selected.Path);
                 };
                 menu.Items.Add(locateItem);
                 break;
@@ -2635,7 +2639,7 @@ public sealed class MainPopup : Form
         if (items.Count == 0)
         {
             var empty = new ListViewItem(string.IsNullOrEmpty(query)
-                ? "暂无 Windows 最近使用记录"
+                ? "暂无最近使用记录"
                 : "无匹配的最近使用记录")
             {
                 ForeColor = UiTheme.TextMuted
@@ -2708,16 +2712,19 @@ public sealed class MainPopup : Form
             if (hideFirst)
                 Hide();
 
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = item.LaunchPath,
-                UseShellExecute = true
-            });
+            _launcher.OpenRecentItem(item);
         }
         catch
         {
             // 最近记录可能在显示后被移动或删除；打开失败时静默忽略。
         }
+    }
+
+    private void LocatePath(string path)
+    {
+        if (_configManager.Config.DefaultOpenWith == OpenWith.RustyFiles && RustyFilesLauncher.TryOpen(path, selectItem: true))
+            return;
+        ProcessLauncher.OpenInExplorer(path);
     }
 
     private void RefreshClipboardHistoryList()

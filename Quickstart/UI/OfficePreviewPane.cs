@@ -27,8 +27,9 @@ public sealed class OfficePreviewPane : UserControl
     private readonly Button _open = new() { Text = "打开", AccessibleName = "用默认程序打开", AutoSize = true, Enabled = false };
     private readonly FileSearchIconButton _back = new(FileSearchGlyph.Back, "返回目录") { Visible = false };
     private readonly FileSearchIconButton _pin = new(FileSearchGlyph.Pin, "钉在最前面") { Visible = false };
+    private readonly FileSearchIconButton _maximize = new(FileSearchGlyph.Maximize, "最大化预览") { Visible = false };
     private readonly FileSearchIconButton _close = new(FileSearchGlyph.Close, "关闭预览") { Visible = false };
-    private readonly TableLayoutPanel _toolbar = new() { Dock = DockStyle.Fill, ColumnCount = 7, RowCount = 1,
+    private readonly TableLayoutPanel _toolbar = new() { Dock = DockStyle.Fill, ColumnCount = 8, RowCount = 1,
         Margin = Padding.Empty, Visible = false };
     private readonly TableLayoutPanel _layout = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty };
     private bool _sizingHeader;
@@ -54,11 +55,12 @@ public sealed class OfficePreviewPane : UserControl
 
     public event EventHandler? OpenRequested;
     internal event EventHandler? BackRequested;
+    internal event EventHandler? MaximizeRequested;
     public event EventHandler? EscapeRequested;
     internal static event Action<string>? FilePreviewed;
     /// <summary>只有独立预览窗启用钉住按钮；本地搜索的内嵌预览保持原样。</summary>
     public event EventHandler? PinToggled;
-    /// <summary>独立预览窗右上角的关闭按钮（本地搜索的内嵌预览不显示）。</summary>
+    /// <summary>关闭独立预览窗口。</summary>
     public event EventHandler? CloseRequested;
     internal event MouseEventHandler? TitleDragRequested;
     internal event Action<Size>? ImageDecoded;
@@ -81,7 +83,7 @@ public sealed class OfficePreviewPane : UserControl
         }
         _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (var i = 0; i < 5; i++) _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (var i = 0; i < 6; i++) _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _toolbar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _toolbar.Controls.Add(_back, 0, 0);
         _toolbar.Controls.Add(_title, 1, 0);
@@ -89,12 +91,15 @@ public sealed class OfficePreviewPane : UserControl
         _toolbar.Controls.Add(_copyAll, 3, 0);
         _toolbar.Controls.Add(_open, 4, 0);
         _toolbar.Controls.Add(_pin, 5, 0);
-        _toolbar.Controls.Add(_close, 6, 0);
-        _back.BackColor = _pin.BackColor = _close.BackColor = UiTheme.Card;
-        _back.Dock = _pin.Dock = _close.Dock = DockStyle.Fill;
+        _toolbar.Controls.Add(_maximize, 6, 0);
+        _toolbar.Controls.Add(_close, 7, 0);
+        _back.BackColor = _pin.BackColor = _maximize.BackColor = _close.BackColor = UiTheme.Card;
+        _back.Dock = _pin.Dock = _maximize.Dock = _close.Dock = DockStyle.Fill;
         _back.Click += (_, _) => BackRequested?.Invoke(this, EventArgs.Empty);
         _toolTips.SetToolTip(_back, _back.AccessibleName);
         _pin.Click += (_, _) => TogglePin();
+        _maximize.Click += (_, _) => MaximizeRequested?.Invoke(this, EventArgs.Empty);
+        _toolTips.SetToolTip(_maximize, _maximize.AccessibleName);
         _close.Click += (_, _) => CloseRequested?.Invoke(this, EventArgs.Empty);
         _toolTips.SetToolTip(_pin, _pin.AccessibleName);
         _toolTips.SetToolTip(_close, _close.AccessibleName);
@@ -119,23 +124,34 @@ public sealed class OfficePreviewPane : UserControl
         try
         {
             int S(int value) => (int)Math.Round(value * DeviceDpi / 96d);
-            var buttonHeight = S(_standalone ? 27 : 36);
-            _layout.RowStyles[0].Height = _path == null ? 0 : S(_standalone ? 30 : 40);
+            var compact = _standalone;
+            var buttonHeight = S(compact ? 27 : 36);
+            _layout.RowStyles[0].Height = _path == null ? 0 : S(compact ? 30 : 40);
             var inset = _standalone ? S(6) : 0;
-            _toolbar.Margin = new Padding(inset, 0, inset, S(_standalone ? 3 : 4));
+            _toolbar.Margin = new Padding(inset, 0, inset, S(compact ? 3 : 4));
             foreach (var button in new[] { _copy, _copyAll, _open })
             {
                 button.MinimumSize = Size.Empty;
-                button.Size = new Size(TextRenderer.MeasureText(button.Text, button.Font).Width + S(_standalone ? 14 : 20), buttonHeight);
-                button.Margin = new Padding(S(_standalone ? 3 : 8), 0, 0, 0);
+                button.Size = new Size(TextRenderer.MeasureText(button.Text, button.Font).Width + S(compact ? 14 : 20), buttonHeight);
+                button.Margin = new Padding(S(compact ? 3 : 8), 0, 0, 0);
             }
-            _back.MinimumSize = _pin.MinimumSize = _close.MinimumSize = Size.Empty;
-            _back.Size = _pin.Size = _close.Size = new Size(S(29), buttonHeight);
+            _back.MinimumSize = _pin.MinimumSize = _maximize.MinimumSize = _close.MinimumSize = Size.Empty;
+            _back.Size = _pin.Size = _maximize.Size = _close.Size = new Size(S(29), buttonHeight);
             _back.Margin = new Padding(0, 0, S(4), 0);
             _pin.Margin = new Padding(S(4), 0, 0, 0);
-            _close.Margin = new Padding(S(2), 0, 0, 0);
+            _maximize.Margin = _close.Margin = new Padding(S(2), 0, 0, 0);
         }
         finally { _sizingHeader = false; }
+    }
+
+    internal void SetMaximized(bool maximized)
+    {
+        var glyph = maximized ? FileSearchGlyph.Restore : FileSearchGlyph.Maximize;
+        if (_maximize.Glyph == glyph) return;
+        _maximize.Glyph = glyph;
+        _maximize.AccessibleName = maximized ? "还原预览" : "最大化预览";
+        _toolTips.SetToolTip(_maximize, _maximize.AccessibleName);
+        _maximize.Invalidate();
     }
 
     internal void UseStandaloneToolbar(string backLabel = "返回目录")
@@ -143,7 +159,7 @@ public sealed class OfficePreviewPane : UserControl
         _back.AccessibleName = backLabel;
         _toolTips.SetToolTip(_back, backLabel);
         _standalone = true;
-        _back.Visible = _pin.Visible = _close.Visible = true;
+        _back.Visible = _pin.Visible = _maximize.Visible = _close.Visible = true;
         _title.Cursor = Cursors.SizeAll;
         _title.ForeColor = UiTheme.TextPrimary;
         foreach (var button in new[] { _copy, _copyAll, _open })
@@ -356,8 +372,9 @@ public sealed class OfficePreviewPane : UserControl
             // asynchronous and the controller can still be painting the previous file.
             _message.BringToFront();
             _web!.Visible = true;
-            Navigate(isPdf ? Origin + document.ResourcePath + (_standalone ? "#view=FitH" : "")
-                : $"{Origin}{AssetRoot}index.html?token={document.Token}&kind={document.Kind}{(_standalone ? "&standalone=1" : "")}");
+            var fit = _standalone;
+            Navigate(isPdf ? Origin + document.ResourcePath + (fit ? "#view=FitH" : "")
+                : $"{Origin}{AssetRoot}index.html?token={document.Token}&kind={document.Kind}{(fit ? "&standalone=1" : "")}");
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)

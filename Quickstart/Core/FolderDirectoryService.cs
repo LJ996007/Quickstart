@@ -60,11 +60,14 @@ public static class FolderDirectoryService
         return (config.FolderFavoriteSource == FolderFavoriteSource.DirectoryOpus ? opus : opus.Concat(local))
             .DistinctBy(e => e.Path, StringComparer.OrdinalIgnoreCase).ToList();
     }
-    public static IReadOnlyList<FolderDirectory> GetRecent(AppConfig config)
+    public static IReadOnlyList<FolderDirectory> GetRecent(AppConfig config) => GetRecent(config, RecentHistorySource.RustyFilesHistory);
+
+    internal static IReadOnlyList<FolderDirectory> GetRecent(AppConfig config, string rustyFilesHistory)
     {
         var used = (config.RecentFolders ?? []).Select(p => (Path: p.Key, Time: p.Value.ToUniversalTime()))
             .Concat(config.Entries.Where(e => e.Type == EntryType.Folder && e.LastUsedAt != default)
                 .Select(e => (Path: e.Path, Time: e.LastUsedAt.ToUniversalTime())))
+            .Concat(RecentHistorySource.ReadRustyFilesFolders(rustyFilesHistory).Select(e => (Path: e.Path, Time: e.UsedUtc)))
             .OrderByDescending(e => e.Time).Select(e => NormalizePath(e.Path)).Where(p => p.Length > 0);
         // Opus's persisted list supplies earlier history; it does not contain per-folder timestamps.
         var opus = config.TrackOpusRecentFolders ? ReadOpusFolders(OpusRecentFile, out _).Select(e => e.Path) : [];

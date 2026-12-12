@@ -9,6 +9,14 @@ body { overflow: hidden; }
 .docx-wrapper { padding: 16px !important; }
 .docx-wrapper > section.docx { margin-bottom: 16px; }
 body.excel #content, .vue-office-excel, .vue-office-excel-main { height: 100%; }
+/* Keep sheet names on one scrollable row inside the grid's fixed-height footer. */
+.excel .x-spreadsheet-bottombar > .x-spreadsheet-menu {
+  display: flex; flex: 1; min-width: 0; overflow-x: auto; overflow-y: hidden;
+  overscroll-behavior-x: contain; scrollbar-width: thin; scrollbar-color: #a9b6c6 transparent;
+}
+.excel .x-spreadsheet-bottombar > .x-spreadsheet-menu > li:not(:first-child) {
+  flex: none; display: flex; align-items: center; height: auto; line-height: normal;
+}
 /* Selection is allowed; editing and external navigation remain disabled. */
 body.docx #content { user-select: text; }
 body.markdown #content { box-sizing: border-box; padding: 20px; background: white; line-height: 1.7; user-select: text; overflow-wrap: anywhere; }

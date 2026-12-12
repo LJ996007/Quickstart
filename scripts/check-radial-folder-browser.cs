@@ -9,6 +9,7 @@
 
 using System.Collections;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using Quickstart.Core;
@@ -33,8 +34,10 @@ static class RadialFolderBrowserChecks
     static void WaitFor(Func<bool> condition, string message)
     {
         var timeout = Stopwatch.StartNew();
-        while (!condition() && timeout.Elapsed < TimeSpan.FromSeconds(5))
+        // 读系统剪贴板有时会短暂失败，第一次读到预期结果就结束等待。
+        while (timeout.Elapsed < TimeSpan.FromSeconds(5))
         {
+            if (condition()) return;
             Application.DoEvents();
             Thread.Sleep(15);
         }
@@ -73,7 +76,25 @@ static class RadialFolderBrowserChecks
         Directory.CreateDirectory(contract);
         CheckRecentParent(contract, configRoot);
         File.WriteAllText(Path.Combine(root, "计划.txt"), "");
-        foreach (var document in new[] { "报告.docx", "清单.xlsx", "演示.pptx", "采购文件.pdf" })
+        // The preview starts reading on the first click, so its DOCX fixture must be readable.
+        using (var docx = ZipFile.Open(Path.Combine(root, "报告.docx"), ZipArchiveMode.Create))
+        {
+            void AddPart(string name, string xml)
+            {
+                using var writer = new StreamWriter(docx.CreateEntry(name).Open());
+                writer.Write(xml);
+            }
+            AddPart("[Content_Types].xml", """
+                <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>
+                """);
+            AddPart("_rels/.rels", """
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>
+                """);
+            AddPart("word/document.xml", """
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>报告</w:t></w:r></w:p></w:body></w:document>
+                """);
+        }
+        foreach (var document in new[] { "清单.xlsx", "演示.pptx", "采购文件.pdf" })
             File.WriteAllText(Path.Combine(root, document), "");
         File.WriteAllText(Path.Combine(year, "合同.txt"), "");
         File.WriteAllText(Path.Combine(contract, "合同.txt"), "");
@@ -128,6 +149,16 @@ static class RadialFolderBrowserChecks
         Check(!wheel.Visible && browser.Visible && screen.WorkingArea.Contains(browser.Bounds),
             $"Arrow must replace the wheel at the bottom-right edge: wheel={wheel.Visible}, browser={browser.Visible}, bounds={browser.Bounds}, work={screen.WorkingArea}");
         Check(HasRoundedCorners(browser.Handle), "The folder browser must use rounded window corners");
+        if (Environment.GetCommandLineArgs().Contains("--layout-only"))
+        {
+            var list = Field<ListView>(browser, "_results");
+            var dpi = browser.DeviceDpi / 96d;
+            Check(browser.Width >= Math.Min(screen.WorkingArea.Width, (int)(540 * dpi)) &&
+                list.Columns[0].Width > list.ClientSize.Width / 2 && list.ShowItemToolTips,
+                "Folder layout must prioritize names and size to its display");
+            Console.WriteLine($"PASS folder layout on {screen.WorkingArea.Size} at {browser.DeviceDpi} DPI: {browser.Bounds}");
+            return;
+        }
         // Keep the fixture open if another app takes foreground while these synthetic inputs run.
         var dismiss = browser.GetType().GetMethod("OnBrowserDeactivate", Flags)!;
         browser.Deactivate -= (EventHandler)dismiss.CreateDelegate(typeof(EventHandler), browser);
@@ -214,17 +245,34 @@ static class RadialFolderBrowserChecks
             "Ctrl+click must reveal the containing folder, files and folders alike");
         Check(Decision(true, true, false, false) == "EnterFolder" && Decision(true, false, false, true) == "OpenFolder",
             "Folder clicks must still enter or open the folder");
-        var compactWidth = browser.Width;
+        var compactBounds = browser.Bounds;
         var nameCell = reportRow.SubItems[0].Bounds;
         results.SelectedItems.Clear();
         reportRow.Selected = true;
+        browser.Deactivate += (EventHandler)dismiss.CreateDelegate(typeof(EventHandler), browser);
+        browser.Activate();
+        results.Focus();
         Call(browser, "OnResultClick", null, new MouseEventArgs(MouseButtons.Left, 1,
             nameCell.Left + 4, nameCell.Top + nameCell.Height / 2, 0));
-        WaitFor(() => Field<Form?>(browser, "_previewPopup") is { Visible: true },
-            "Single click did not pop up the separate preview window");
+        var side = Field<Quickstart.UI.OfficePreviewPane>(browser, "_preview");
         var previewPopup = Field<Form>(browser, "_previewPopup");
+        Check(browser.Visible && results.Focused && previewPopup.Visible && side.FindForm() == previewPopup
+            && previewPopup != browser && previewPopup.Owner == null && browser.Bounds == compactBounds
+            && Field<string>(side, "_path") == Path.Combine(root, "报告.docx") && screen.WorkingArea.Contains(previewPopup.Bounds),
+            "A click must open an independent preview without resizing or deactivating the directory");
+        previewPopup.Activate();
+        Application.DoEvents();
+        Check(browser.Visible && previewPopup.Visible && GetActiveWindow() == previewPopup.Handle,
+            "Activating the preview dismissed the directory");
+        browser.Activate();
+        results.Focus();
+        Application.DoEvents();
+        Check(browser.Visible && previewPopup.Visible && results.Focused, "Returning to the list dismissed the preview");
+        var reader = Field<Task>(side, "_previewTask");
+        Call(browser, "ProcessCmdKey", new Message(), Keys.Space);
+        WaitFor(() => Field<Form?>(browser, "_previewPopup") is { Visible: true }, "Space did not enlarge the preview");
         var pane = Field<Quickstart.UI.OfficePreviewPane>(previewPopup, "_pane");
-        Check(browser.Width == compactWidth, "The folder list must stay compact when the preview pops out");
+        Check(side == pane && ReferenceEquals(reader, Field<Task>(pane, "_previewTask")), "Space restarted the preview");
         Check(!browser.Visible && previewPopup.ShowInTaskbar && !previewPopup.TopMost,
             "The preview must replace the directory with a regular taskbar window");
         Check(screen.WorkingArea.Contains(previewPopup.Bounds), "The preview window left the working area");
@@ -258,11 +306,17 @@ static class RadialFolderBrowserChecks
         Check(!previewPopup.TopMost && previewPopup.Visible, "Unpin must restore normal z-order");
         var back = Field<Button>(pane, "_back");
         back.PerformClick();
-        Check(!previewPopup.Visible && browser.Visible && reportRow.Selected, "Back must restore the selected file");
+        Check(!previewPopup.Visible && browser.Visible && browser.TopMost && reportRow.Selected && browser.Bounds == compactBounds,
+            "Back must restore the selected file and original directory bounds");
 
         var click = new MouseEventArgs(MouseButtons.Left, 1, nameCell.Left + 4, nameCell.Top + nameCell.Height / 2, 0);
         Call(browser, "OnResultClick", results, click);
-        WaitFor(() => previewPopup.Visible && !browser.Visible, "Second preview did not replace the folder");
+        var maximize = Field<Button>(side, "_maximize");
+        maximize.PerformClick();
+        WaitFor(() => previewPopup.Visible && !browser.Visible && previewPopup.WindowState == FormWindowState.Maximized,
+            "Maximize did not show the preview on its own");
+        maximize.PerformClick();
+        Check(previewPopup.WindowState == FormWindowState.Normal, "Preview did not restore to normal size");
         Call(browser, "ShowFolder", year, "另一目录", browser.Bounds);
         WaitFor(() => browser.Visible && results.Items.Count == 2, "Could not browse another folder");
         Check(previewPopup.Visible, "Opening another folder closed the background preview");
@@ -319,6 +373,9 @@ static class RadialFolderBrowserChecks
             bitmap.Save(Path.Combine(scratch, "directory-search.png"));
         }
 
+        query.Text = "合同 采购";
+        WaitFor(() => results.Items.Count == 1 && results.Items[0].SubItems[1].Text == Path.Combine("2026", "采购"),
+            "Search did not match the parent project and the file in different path components");
         scope.Checked = false;
         query.Text = "无此文件";
         query.Text = "计划";

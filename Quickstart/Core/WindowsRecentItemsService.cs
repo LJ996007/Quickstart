@@ -52,28 +52,29 @@ internal static class WindowsRecentItemsService
 
     private static IReadOnlyList<WindowsRecentItem> LoadItems()
     {
-        try
+        var candidates = RecentHistorySource.ReadCandidates(Environment.GetFolderPath(Environment.SpecialFolder.Recent), RecentHistorySource.RustyFilesHistory);
+        return MergeItems(candidates);
+    }
+
+    internal static IReadOnlyList<WindowsRecentItem> MergeItems(RecentPath[] candidates)
+    {
+        var folders = candidates.Where(e => !e.IsShortcut).Select(e => e.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var items = new List<WindowsRecentItem>();
+        foreach (var entry in candidates)
         {
-            var recentFolder = Environment.GetFolderPath(Environment.SpecialFolder.Recent);
-            if (string.IsNullOrWhiteSpace(recentFolder)) return [];
-            // 不解析 .lnk 的 COM 目标：内置 COM 与单文件裁剪不兼容，会导致发布版
-            // 返回空记录甚至损坏路径。Windows Shell 可以直接打开快捷方式本身。
-            return new DirectoryInfo(recentFolder)
-                .EnumerateFiles("*.lnk", SearchOption.TopDirectoryOnly)
-                .OrderByDescending(file => file.LastWriteTimeUtc)
-                .DistinctBy(file => file.Name, StringComparer.OrdinalIgnoreCase)
-                .Take(MaxItems)
-                .Select(shortcut => new WindowsRecentItem(
-                    Path.GetFileNameWithoutExtension(shortcut.Name),
-                    shortcut.FullName,
-                    shortcut.FullName,
-                    IsDirectory: false,
-                    shortcut.LastWriteTime))
-                .ToList();
+            // Keep ordinary shell shortcuts launchable even when their target cannot be resolved.
+            var target = entry.IsShortcut && folders.Count > 0 ? WindowsRecentFolders.ReadShortcutTarget(entry.Path) : entry.Path;
+            if (!seen.Add(target.Length == 0 ? entry.Path : target)) continue;
+            if (!entry.IsShortcut || folders.Contains(target))
+            {
+                var folder = FolderDirectoryService.FromPath(target);
+                items.Add(new(folder.Name, target, target, true, entry.UsedUtc.ToLocalTime()));
+            }
+            else
+                items.Add(new(Path.GetFileNameWithoutExtension(entry.Path), entry.Path, entry.Path, false, entry.UsedUtc.ToLocalTime()));
+            if (items.Count == MaxItems) break;
         }
-        catch
-        {
-            return [];
-        }
+        return items;
     }
 }

@@ -72,6 +72,19 @@ if (standalone) {
 function scheduleFit() {
   if (standalone && !fitFrame) fitFrame = requestAnimationFrame(fitContent);
 }
+
+function enableSheetTabScrolling() {
+  const tabs = content.querySelector('.x-spreadsheet-bottombar > .x-spreadsheet-menu');
+  if (!tabs) return;
+  tabs.addEventListener('wheel', event => {
+    // Horizontal swipes and Shift+wheel already scroll the overflow container natively.
+    if (event.ctrlKey || event.shiftKey || event.deltaX || !event.deltaY || tabs.scrollWidth <= tabs.clientWidth) return;
+    const unit = event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? tabs.clientWidth
+      : event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 : 1;
+    tabs.scrollLeft += event.deltaY * unit;
+    event.preventDefault();
+  }, { passive: false });
+}
 function fitContent() {
   fitFrame = 0;
   if (!ready) return;
@@ -187,7 +200,7 @@ async function readDocument() {
 }
 
 async function load() {
-  if (!token || !(['docx', 'xlsx', 'xls'].includes(kind) || isMarkdown || isImage)) return;
+  if (!token || !(['docx', 'xlsx', 'xlsm', 'xls'].includes(kind) || isMarkdown || isImage)) return;
   const start = performance.now();
   if (isMarkdown || isImage) {
     document.body.classList.add(isImage ? 'image' : 'markdown');
@@ -230,6 +243,7 @@ async function load() {
     : { xls: kind === 'xls', minRowLength: 30, minColLength: 10, showContextmenu: false,
         cellSelected: selectedCell, cellsSelected: selectedCell });
   await preview.preview(buffer);
+  if (moduleKind === 'excel') enableSheetTabScrolling();
   ready = true;
   if (standalone) fitContent();
   notify('ready', `${Math.round(performance.now() - start)} ms`);

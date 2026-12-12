@@ -34,6 +34,28 @@ Check(all.Items.Single(item => item.FullPath == large).Size == 128, "File metada
 Check(all.Items.Where(item => item.IsFolder).All(item => item.Size == null), "Directory size must remain unknown");
 Check((await Read(root, "ALPHA 中文 [V1] #")).Items.Single().FullPath == small, "Case-insensitive literal filtering lost Unicode or punctuation");
 Check((await Read(root, "*")).Total == 0, "Folder filtering unexpectedly interpreted wildcards");
+Check((await Read(root, "中文 alpha")).Items.Single().FullPath == small, "Words must match in either order");
+var across = await LocalFolderBrowser.ReadAsync(root, "递归 中文", 1, 0, 1, default, includeSubfolders: true);
+Check(across.Items.Single().Name == "不应递归列出.txt" && (await Read(root, "递归 中文")).Total == 0,
+    "Cross-directory terms failed or escaped the recursive-search scope");
+var words = new FileSearchTerms("  北航　评分 ");
+Check(words.EverythingQuery(1) == "file: <<北航|评分> path:北航 path:评分>", "Everything path and name grouping failed");
+foreach (var advanced in new[] { "ext:xlsx 评分", "regex:报告.*", "file: <北航|北大>", "\"北 航\" 评分", "!tmp 评分", @"C:\北航 评分", "*.docx 招标" })
+    Check(new FileSearchTerms(advanced).EverythingQuery(0) == advanced, "Advanced query was rewritten");
+Check(new FileSearchTerms("2026150").EverythingQuery(0) == "<path:2026150|path:20260150>"
+    && new FileSearchTerms("2026150 评分").MatchesLocal("评分.xlsx", @"项目20260150\评分.xlsx"),
+    "Project number did not match the directory with and without the leading zero");
+var now = DateTime.Now;
+var work = Path.GetFullPath("项目资料");
+var recent = Path.Combine(work, "北航评分表.xlsx");
+var ranking = new FileSearchRanking(new("评分"), new Dictionary<string, DateTime> { [recent] = DateTime.UtcNow });
+var sorted = ranking.Order([
+    new(Path.Combine(work, "~$评分.xlsx"), false, 5, now), new(Path.Combine(work, "评分资料"), true, null, now),
+    new(Path.Combine(work, "评分明细.xlsx"), false, 100, now), new(recent, false, 100, now.AddMonths(-5)),
+    new(Path.Combine(work, "评分.xlsx"), false, 100, now.AddMonths(-5))
+]).Select(item => item.Name);
+Check(sorted.SequenceEqual(["评分.xlsx", "北航评分表.xlsx", "评分明细.xlsx", "评分资料", "~$评分.xlsx"]),
+    "Exact name, recent use, document, folder and temporary file ranking changed");
 Check((await Read(root, kind: 1)).Total == 3 && (await Read(root, kind: 2)).Total == 2, "File/folder filters failed");
 Check((await Read(root, "中文", kind: 1)).Items.Single().FullPath == small, "Name and kind filters did not compose");
 var byDate = await Read(root, sort: 14);

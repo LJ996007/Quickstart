@@ -2,7 +2,6 @@ namespace Quickstart.UI;
 
 using System.Collections.Specialized;
 using System.ComponentModel;
-using System.Diagnostics;
 using Quickstart.Core;
 using Quickstart.Utils;
 
@@ -21,11 +20,12 @@ internal sealed class RadialFolderBrowserPopup : Form
     private readonly BufferedListView _results = new()
     {
         View = View.Details, HeaderStyle = ColumnHeaderStyle.None, FullRowSelect = true,
-        MultiSelect = false, HideSelection = false, ShowItemToolTips = false, AccessibleName = "目录内容"
+        MultiSelect = false, HideSelection = false, ShowItemToolTips = true, AccessibleName = "目录内容"
     };
     private readonly Button _previous = new() { Text = "上一页" };
     private readonly Button _next = new() { Text = "下一页" };
-    private readonly System.Windows.Forms.Timer _previewDelay = new();
+    private readonly OfficePreviewPane _preview = new() { Margin = Padding.Empty };
+    private readonly ResultPreview _sidePreview;
     private readonly Label _status = new() { AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly TableLayoutPanel _layout = new();
     private readonly TableLayoutPanel _navigation = new();
@@ -33,7 +33,8 @@ internal sealed class RadialFolderBrowserPopup : Form
     private readonly TableLayoutPanel _footer = new();
     private readonly ContextMenuStrip _ancestors = new();
     private readonly ContextMenuStrip _menu = new();
-    private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 180 };
+    private readonly System.Windows.Forms.Timer _debounce = new() { Interval = 55 };
+    private FileSearchRanking? _ranking;
     private readonly ImageList _icons = new() { ColorDepth = ColorDepth.Depth32Bit };
     private readonly List<FolderView> _history = [];
     private CancellationTokenSource? _read;
@@ -45,7 +46,6 @@ internal sealed class RadialFolderBrowserPopup : Form
     private bool _opening;
     private Font? _displayFont;
     private int _displayDpi;
-    private FileSearchResult? _previewPending;
     private PreviewOrigin? _previewOrigin;
     private FilePreviewPopup? _previewPopup;
     private Point _anchor;
@@ -107,6 +107,7 @@ internal sealed class RadialFolderBrowserPopup : Form
             _layout.Controls.Add(control, 0, _layout.Controls.Count);
         }
         Controls.Add(_layout);
+        _sidePreview = new ResultPreview(this, _results, EnsurePreviewPopup(), _status, RememberPreview, ShowStandalonePreview);
 
         _back.Click += (_, _) => GoBack();
         _breadcrumb.Click += (_, _) => ShowAncestors();
@@ -116,6 +117,7 @@ internal sealed class RadialFolderBrowserPopup : Form
         _dragGrip.MouseUp += EndDrag;
         _dragGrip.MouseCaptureChanged += (_, _) => { if (!_dragGrip.Capture) _dragOffset = null; };
         _query.TextChanged += (_, _) => ScheduleSearch();
+        _query.CompositionChanged += (_, _) => ScheduleSearch(committed: !_query.Composing);
         _includeSubfolders.CheckedChanged += (_, _) => ScheduleSearch();
         _debounce.Tick += (_, _) => { _debounce.Stop(); _ = LoadAsync(); };
         _previous.Click += (_, _) => _ = LoadAsync(_page!.Offset - EverythingIpcProtocol.PageSize);
@@ -124,7 +126,11 @@ internal sealed class RadialFolderBrowserPopup : Form
         _results.MouseDown += OnResultMouseDown;
         _results.MouseUp += OnResultClick;
         _results.MouseDoubleClick += OnResultDoubleClick;
-        _previewDelay.Tick += (_, _) => FlushPreview();
+        _results.KeyUp += (_, e) =>
+        {
+            if (e.KeyCode is Keys.Up or Keys.Down or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown)
+                _sidePreview.Show(Selected);
+        };
         Deactivate += OnBrowserDeactivate;
         FormClosing += (_, e) =>
         {
@@ -135,7 +141,7 @@ internal sealed class RadialFolderBrowserPopup : Form
     private void OnBrowserDeactivate(object? sender, EventArgs e)
     {
         if (_opening || _ancestors.Visible || _menu.Visible) return;
-        if (Bounds.Contains(Cursor.Position)) return;
+        if (Bounds.Contains(Cursor.Position) || _sidePreview.CheckActivation()) return;
         Hide();
     }
 
@@ -174,8 +180,8 @@ internal sealed class RadialFolderBrowserPopup : Form
 
     private void OnResultMouseDown(object? sender, MouseEventArgs e)
     {
-        if (e.Button == MouseButtons.Left && e.Clicks > 1) CancelPendingPreview();
         if (e.Button != MouseButtons.Right) return;
+        _sidePreview.Reset();
         // 右键先选中光标下的条目，避免误操作上一次选中的文件。
         _results.SelectedItems.Clear();
         if (_results.GetItemAt(e.X, e.Y) is { } item) item.Selected = true;
@@ -203,8 +209,7 @@ internal sealed class RadialFolderBrowserPopup : Form
 
     private void Reveal(FileSearchResult result)
     {
-        // Windows 文件名不含引号，explorer 的 /select 只接受一个带引号的参数。
-        using var process = Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{result.FullPath}\"") { UseShellExecute = true });
+        ProcessLauncher.OpenFileManager(result.FullPath, _config.Config.DefaultOpenWith, selectItem: true);
     }
 
     private static void ConfigureRow(TableLayoutPanel row, params Control[] controls)
@@ -224,6 +229,7 @@ internal sealed class RadialFolderBrowserPopup : Form
 
     public void ShowFolder(string folder, string title, Rectangle anchor)
     {
+        SearchUsage.Refresh();
         _history.Clear();
         _root = folder;
         string? pathError = null;
@@ -237,7 +243,7 @@ internal sealed class RadialFolderBrowserPopup : Form
         }
         _rootName = title;
         SetFolder(_root);
-        var screen = Screen.FromPoint(anchor.Location);
+        var screen = Screen.FromRectangle(anchor);
         UiScaleHelper.MoveIntoWorkingArea(this, screen);
         ApplyMetrics(screen, anchor.Location);
         ShowBrowser(_query);
@@ -281,7 +287,9 @@ internal sealed class RadialFolderBrowserPopup : Form
         int S(int value) => UiScaleHelper.Scale(value, dpi);
         var area = screen.WorkingArea;
         _anchor = anchor;
-        var size = PopupScreenLayout.Fit(new Size(S(430), S(526)), area.Size);
+        var size = PopupScreenLayout.Fit(new Size(
+            Math.Clamp((int)(area.Width * .46), S(540), S(960)),
+            Math.Clamp((int)(area.Height * .66), S(430), S(820))), area.Size);
         var location = _dragOffset.HasValue ? Location : new Point(
             Math.Clamp(anchor.X, area.Left, Math.Max(area.Left, area.Right - size.Width)),
             Math.Clamp(anchor.Y, area.Top, Math.Max(area.Top, area.Bottom - size.Height)));
@@ -308,7 +316,7 @@ internal sealed class RadialFolderBrowserPopup : Form
         _layout.RowStyles[3].Height = S(30);
         _navigation.ColumnStyles[0].Width = S(34);
         _navigation.ColumnStyles[2].Width = S(34);
-        _search.ColumnStyles[1].Width = S(82);
+        _search.ColumnStyles[1].Width = Math.Max(S(82), TextRenderer.MeasureText(_includeSubfolders.Text, Font).Width + S(24));
         _includeSubfolders.Margin = new Padding(S(6), 0, 0, S(5));
         _search.Controls[0].Margin = new Padding(0, 0, 0, S(5));
         _footer.ColumnStyles[1].Width = S(60);
@@ -370,7 +378,7 @@ internal sealed class RadialFolderBrowserPopup : Form
         var width = _results.ClientSize.Width;
         if (width <= 0) return;
         var arrow = Math.Min(width / 3, UiScaleHelper.Scale(_results, 68));
-        var relative = IncludeSubfolders ? (int)(width * .32) : 0;
+        var relative = IncludeSubfolders ? Math.Min(width / 4, UiScaleHelper.Scale(_results, 230)) : 0;
         void SetWidth(int column, int value)
         {
             if (_results.Columns[column].Width != value) _results.Columns[column].Width = value;
@@ -382,13 +390,19 @@ internal sealed class RadialFolderBrowserPopup : Form
 
     private bool IncludeSubfolders => _includeSubfolders.Checked && !string.IsNullOrWhiteSpace(_query.Text);
 
-    private void ScheduleSearch()
+    private void ScheduleSearch(bool committed = false)
     {
         if (_changing) return;
         CancelRead();
+        _ranking = null;
+        if (_query.Composing) return;
         _includeSubfolders.Enabled = !string.IsNullOrWhiteSpace(_query.Text);
-        ClearResults("正在读取…");
-        _debounce.Start();
+        if (committed) _ = LoadAsync();
+        else
+        {
+            ClearResults("正在读取…");
+            _debounce.Start();
+        }
     }
 
     private void CancelRead()
@@ -407,8 +421,11 @@ internal sealed class RadialFolderBrowserPopup : Form
         _read = request;
         try
         {
-            var page = await LocalFolderBrowser.ReadAsync(_folder, _query.Text.Trim(), 0, offset, 1, request.Token,
-                selectedPath: restore?.Selection, includeSubfolders: IncludeSubfolders, lastUsed: _config.GetFolderBrowserUsage());
+            var terms = new FileSearchTerms(_query.Text);
+            if (terms.Text.Length > 0) _ranking ??= SearchUsage.Snapshot(_config, terms, _folder);
+            var page = await LocalFolderBrowser.ReadAsync(_folder, terms.Text, 0, offset, 1, request.Token,
+                selectedPath: restore?.Selection, includeSubfolders: IncludeSubfolders,
+                lastUsed: _ranking == null ? _config.GetFolderBrowserUsage() : null, ranking: _ranking);
             if (ReferenceEquals(_read, request) && Visible)
             {
                 if (keepRows && page.HasSameContents(_page)) return;
@@ -432,7 +449,7 @@ internal sealed class RadialFolderBrowserPopup : Form
 
     private void ClearResults(string status)
     {
-        CancelPendingPreview();
+        _sidePreview.Reset();
         _page = null;
         if (_results.Items.Count != 0) _results.Items.Clear();
         _previous.Visible = _next.Visible = false;
@@ -452,7 +469,7 @@ internal sealed class RadialFolderBrowserPopup : Form
                 var row = new ListViewItem([item.Name, relative == "." ? "" : relative, item.IsFolder ? "›" : ""],
                     EnsureResultIcon(item))
                 {
-                    Tag = item, UseItemStyleForSubItems = false
+                    Tag = item, UseItemStyleForSubItems = false, ToolTipText = item.Name
                 };
                 row.SubItems[1].ForeColor = UiTheme.TextSecondary;
                 row.SubItems[2].ForeColor = UiTheme.AccentText;
@@ -468,19 +485,7 @@ internal sealed class RadialFolderBrowserPopup : Form
             ? (string.IsNullOrWhiteSpace(_query.Text) ? "此文件夹为空" : "未找到匹配项")
             : (_next.Visible ? $"{page.Offset + 1}–{page.Offset + page.Items.Count} / {page.Total}" : "");
         ResizeColumns();
-        if (_previewPopup == null && page.Items.Any(item => !item.IsFolder && OfficePreviewDocument.IsSupported(item.FullPath)))
-        {
-            Application.Idle -= WarmPreviewOnIdle;
-            Application.Idle += WarmPreviewOnIdle;
-        }
-    }
-
-    private void WarmPreviewOnIdle(object? sender, EventArgs e)
-    {
-        Application.Idle -= WarmPreviewOnIdle;
-        if (Visible && !Disposing && !IsDisposed && _previewPopup == null &&
-            _page?.Items.FirstOrDefault(item => !item.IsFolder && OfficePreviewDocument.IsSupported(item.FullPath)) is { } file)
-            _ = EnsurePreviewPopup().WarmUpAsync(file.FullPath, Bounds);
+        _sidePreview.WarmFor(page);
     }
 
     private string EnsureResultIcon(FileSearchResult item)
@@ -501,6 +506,7 @@ internal sealed class RadialFolderBrowserPopup : Form
     private void SetFolder(string path, string query = "", bool includeSubfolders = false)
     {
         CancelRead();
+        _ranking = null;
         _folder = path;
         _changing = true;
         _query.Text = query;
@@ -574,7 +580,7 @@ internal sealed class RadialFolderBrowserPopup : Form
         var hit = _results.HitTest(e.Location);
         if (hit.Item?.Tag is not FileSearchResult result) return;
         var arrow = hit.SubItem == hit.Item.SubItems[2];
-        if (!arrow && hit.SubItem != hit.Item.SubItems[0]) return;
+        if (result.IsFolder && !arrow && hit.SubItem != hit.Item.SubItems[0]) return;
         ActivateResult(result, arrow, reveal: Control.ModifierKeys.HasFlag(Keys.Control), open: false);
     }
 
@@ -597,38 +603,24 @@ internal sealed class RadialFolderBrowserPopup : Form
 
     private void ActivateResult(FileSearchResult result, bool arrow, bool reveal, bool open)
     {
-        CancelPendingPreview();
         switch (ResolveClick(result.IsFolder, arrow, reveal, open))
         {
             case ResultClick.Reveal: Reveal(result); break;
             case ResultClick.EnterFolder: EnterFolder(result.FullPath); break;
             case ResultClick.OpenFolder:
             case ResultClick.OpenFile: Open(result); break;
-            default:
-                if (!FilePreviewPopup.CanPreviewFile(result, out var reason))
-                {
-                    _status.Text = reason;
-                    return;
-                }
-                _previewPending = result;
-                // The list must receive the second click before it is hidden.
-                _previewDelay.Interval = SystemInformation.DoubleClickTime;
-                _previewDelay.Start();
-                BeginInvoke(() =>
-                {
-                    if (Visible && _previewPending == result)
-                        EnsurePreviewPopup().PrepareFile(result.FullPath, Bounds);
-                });
-                break;
+            default: _sidePreview.Show(result); break;
         }
     }
 
-    private void FlushPreview()
+    private void RememberPreview(FileSearchResult result) =>
+        _previewOrigin = new(result, CaptureView(result.FullPath), _history.ToArray(), _root, _rootName, _anchor);
+
+    private void ShowStandalonePreview()
     {
-        _previewDelay.Stop();
-        if (_previewPending is not { } result) return;
-        _previewPending = null;
-        _previewOrigin = new(result, CaptureView(result.FullPath), _history.ToArray(), _root, _rootName, Location);
+        if (!Visible || Selected is not { IsFolder: false } result) return;
+        if (!FilePreviewPopup.CanPreviewFile(result, out var reason)) { _status.Text = reason; return; }
+        RememberPreview(result);
         EnsurePreviewPopup().ShowFile(result.FullPath, Bounds);
         Hide();
     }
@@ -637,9 +629,13 @@ internal sealed class RadialFolderBrowserPopup : Form
     {
         if (_previewPopup is null || _previewPopup.IsDisposed)
         {
-            _previewPopup = new FilePreviewPopup();
+            _previewPopup = new FilePreviewPopup("返回目录", _preview);
             _previewPopup.OpenRequested += () => { if (_previewOrigin is { } origin) Open(origin.File); };
-            _previewPopup.BackRequested += ReturnFromPreview;
+            _previewPopup.BackRequested += () =>
+            {
+                if (_sidePreview.IsOpen) _sidePreview.Close();
+                else ReturnFromPreview();
+            };
             _previewPopup.VisibleChanged += (_, _) => { if (!_previewPopup.Visible) _previewOrigin = null; };
         }
         return _previewPopup;
@@ -669,14 +665,6 @@ internal sealed class RadialFolderBrowserPopup : Form
         _ = LoadAsync(origin.View.Page?.Offset ?? 0, origin.View, keepRows: origin.View.Page != null);
     }
 
-    private void CancelPendingPreview()
-    {
-        Application.Idle -= WarmPreviewOnIdle;
-        _previewDelay.Stop();
-        if (_previewPending != null) _previewPopup?.DiscardPreparedFile();
-        _previewPending = null;
-    }
-
     private void Open(FileSearchResult result)
     {
         _config.RecordFolderBrowserUse(result.FullPath);
@@ -686,7 +674,13 @@ internal sealed class RadialFolderBrowserPopup : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData == Keys.Escape) { Hide(); return true; }
+        if (_query.Focused && _query.Composing) return base.ProcessCmdKey(ref msg, keyData);
+        if (keyData == Keys.Escape)
+        {
+            if (_sidePreview.IsOpen) _sidePreview.Close(); else Hide();
+            return true;
+        }
+        if (keyData == Keys.Space && _results.Focused) { ShowStandalonePreview(); return true; }
         if (keyData == (Keys.Alt | Keys.Left)) { GoBack(); return true; }
         if (keyData == (Keys.Control | Keys.F)) { _query.Focus(); _query.SelectAll(); return true; }
         if (_results.Focused && keyData == (Keys.Control | Keys.Shift | Keys.C)) { RunAction(CopySelectedPath); return true; }
@@ -694,7 +688,9 @@ internal sealed class RadialFolderBrowserPopup : Form
         if (_query.Focused && keyData == Keys.Down && _results.Items.Count > 0)
         {
             _results.Items[0].Selected = true;
+            _results.Items[0].Focused = true;
             _results.Focus();
+            _sidePreview.Show(Selected);
             return true;
         }
         if ((_query.Focused || _results.Focused) && keyData is Keys.Enter or (Keys.Control | Keys.Enter))
@@ -717,7 +713,7 @@ internal sealed class RadialFolderBrowserPopup : Form
         if (!Visible && !Disposing && !IsDisposed)
         {
             CancelRead();
-            CancelPendingPreview();
+            _sidePreview.Reset();
         }
     }
 
@@ -725,10 +721,8 @@ internal sealed class RadialFolderBrowserPopup : Form
     {
         if (disposing)
         {
-            Application.Idle -= WarmPreviewOnIdle;
             CancelRead();
             _debounce.Dispose();
-            _previewDelay.Dispose();
             _previewPopup?.Dispose();
             _ancestors.Dispose();
             _menu.Dispose();

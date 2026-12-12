@@ -29,7 +29,15 @@ foreach (var bottom in new[] { work.Top + 100, work.Top + work.Height / 2, work.
     var expanded = Layout(dialog, work, dpi, true);
     Check(compact.bounds.Top + compact.offset == expanded.bounds.Top + expanded.offset, "Input moved when expanding");
     Check(compact.bounds.Left == expanded.bounds.Left && compact.bounds.Width == expanded.bounds.Width, "Horizontal anchor changed");
+    if (dialog.Bottom >= work.Top && dialog.Bottom + compact.bounds.Height <= work.Bottom)
+        Check(compact.bounds.Top == dialog.Bottom, "Gap between dialog and compact bar");
     Check(work.Contains(compact.bounds) && work.Contains(expanded.bounds), "Off-screen bounds");
+    // Compare doubled centers so an odd width difference allows exactly half a pixel.
+    var centerDelta = compact.bounds.Left + compact.bounds.Right - dialog.Left - dialog.Right;
+    Check(Math.Abs(centerDelta) <= 1 ||
+        (centerDelta > 0 && compact.bounds.Left == work.Left) ||
+        (centerDelta < 0 && compact.bounds.Right == work.Right),
+        "The bar must be centered unless a screen edge prevents it");
     Check(expanded.listHeight > 0, "No usable list space");
     int S(int value) => (int)Math.Round(value * dpi / 96d);
     if (expanded.offset > 0)
@@ -41,5 +49,5 @@ foreach (var bottom in new[] { work.Top + 100, work.Top + work.Height / 2, work.
 var lower = Layout(new Rectangle(10, 100, 1400, 800), new Rectangle(0, 0, 1920, 1040), 96, true);
 Check(lower.offset > 0 && lower.bounds.Top > 600, "Bottom dialog jumped to screen top");
 var upper = Layout(new Rectangle(10, 40, 900, 400), new Rectangle(0, 0, 1920, 1040), 96, true);
-Check(upper.offset == 0 && upper.bounds.Top == 444, "Enough space should expand downward");
+Check(upper.offset == 0 && upper.bounds.Top == 440, "Enough space should expand downward");
 Console.WriteLine($"PASS {count} placements: stable input, upward/downward results, screen edges, multi-monitor origins, 100–200% DPI.");

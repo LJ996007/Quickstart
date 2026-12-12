@@ -193,22 +193,19 @@ static class MiddleClickChecks
             var cell = row.Bounds;
             var clock = Stopwatch.StartNew();
             Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 10, cell.Top + cell.Height / 2, 0));
-            await Until(() => Field<Form?>(host, "_standalonePreview") is { Visible: true }, "Preview did not open");
-            var popup = Field<Form>(host, "_standalonePreview");
-            var pane = Field<OfficePreviewPane>(popup, "_pane");
+            var pane = Field<OfficePreviewPane>(host, "_preview");
+            Check(host.Visible && list.Visible && pane.Visible && pane.FindForm() != host, "Click did not open a separate preview");
             var opened = clock.ElapsedMilliseconds;
             await Until(() => Field<string?>(pane, "_path") == Path.Combine(folder, name) && !Field<Label>(pane, "_message").Visible,
                 "Document still loading: " + name);
             Console.WriteLine($"PERF {name}: click-to-window={opened} ms, click-to-content={clock.ElapsedMilliseconds} ms");
-            Field<Button>(pane, "_back").PerformClick();
         }
         await Until(() => list.Items.Cast<ListViewItem>().Any(i => i.Text == "说明.md"), "Back did not restore the file list");
         var cancelled = list.Items.Cast<ListViewItem>().Single(i => i.Text == "说明.md");
         cancelled.Selected = cancelled.Focused = true;
         cancelled.EnsureVisible();
         var pos = new Point(cancelled.Bounds.Left + 10, cancelled.Bounds.Top + cancelled.Bounds.Height / 2);
-        var window = Field<Form>(host, "_standalonePreview");
-        var prepared = Field<OfficePreviewPane>(window, "_pane");
+        var prepared = Field<OfficePreviewPane>(host, "_preview");
         var reported = new List<string>();
         var history = typeof(OfficePreviewPane).GetEvent("FilePreviewed", BindingFlags.NonPublic | BindingFlags.Static)!;
         Action<string> record = reported.Add;
@@ -217,11 +214,11 @@ static class MiddleClickChecks
         {
             Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, pos.X, pos.Y, 0));
             await Until(() => Field<string?>(prepared, "_path") == Path.Combine(folder, cancelled.Text), "File did not prepare");
-            Call(list, "OnMouseDown", new MouseEventArgs(MouseButtons.Left, 2, pos.X, pos.Y, 0));
+            Call(host, "ProcessCmdKey", new Message(), Keys.Escape);
             await Task.Delay(SystemInformation.DoubleClickTime + 100);
-            Check(host.Visible && !window.Visible && reported.Count == 0 && Field<string?>(prepared, "_path") == null,
-                "Second click left a preview open or added a hidden document to history");
-            Console.WriteLine("PASS second-click cancellation and hidden preview history");
+            Check(host.Visible && !prepared.Visible && reported.Count == 0 && Field<string?>(prepared, "_path") == null,
+                "Escape left a preview open or added a hidden document to history");
+            Console.WriteLine("PASS preview cancellation and hidden preview history");
         }
         finally { history.GetRemoveMethod(true)!.Invoke(null, [record]); }
     }
@@ -239,7 +236,7 @@ static class MiddleClickChecks
         AppPaths.SetRootForTests(Path.Combine(root, "config"));
         Directory.CreateDirectory(root);
         var appLink = args.Contains("--live") ? CreateTestLauncher(root) : null;
-        var file = Path.Combine(root, "Quickstart中键实时预览测试.md");
+        var file = Path.Combine(root, "Quickstart中键长文件名预览测试_公开招标项目全流程采购文件及评审报告归档材料_征求意见汇总与修改说明_最终核对版_第六稿_2026-12-09.md");
         File.WriteAllText(file, "# Quickstart 搜索预览测试");
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
@@ -288,6 +285,8 @@ static class MiddleClickChecks
                 query.Text = "微信";
                 SendMessage(query.Handle, 0x010E, 0, 0);
                 Check(list.Visible && list.FindForm() == query.FindForm() && host.Location == idle.Location, "Results moved or detached from input");
+                Check(!Field<System.Windows.Forms.Timer>(host, "_debounce").Enabled && Field<object?>(host, "_searchCts") != null,
+                    "Committed IME text should start the query without another typing delay");
                 if (args.Contains("--live"))
                 {
                     await Until(() => Field<FileSearchPage?>(host, "_page") != null, "Everything did not complete: " + Field<Label>(host, "_status").Text);
@@ -307,7 +306,7 @@ static class MiddleClickChecks
                 }
                 query.Text = "Quickstart";
                 await Task.Delay(160);
-                query.Text = "Quickstart中键实时预览测试";
+                query.Text = "Quickstart中键长文件名预览测试";
                 if (args.Contains("--live"))
                     await Until(() => list.Items.Cast<ListViewItem>().Any(i => ((FileSearchResult)i.Tag!).FullPath == file)
                         && list.Items.Cast<ListViewItem>().All(i => i.Text.Contains(query.Text, StringComparison.OrdinalIgnoreCase)),
@@ -315,23 +314,48 @@ static class MiddleClickChecks
                 else
                 {
                     await (Task)Call(host, "BrowseFolderAsync", root)!;
-                    query.Text = "Quickstart中键实时预览测试";
+                    query.Text = "Quickstart中键长文件名预览测试";
                     await Until(() => list.Items.Count == 1, "Folder live search failed");
                 }
                 var row = list.Items.Cast<ListViewItem>().Single(i => ((FileSearchResult)i.Tag!).FullPath == file);
+                Check(Screen.FromControl(host).WorkingArea.Contains(host.Bounds) && host.Width >= idle.Width,
+                    "Expanded search must fit the display and give results at least the input width");
+                Check(list.Columns[0].Width > list.ClientSize.Width / 2 && list.ShowItemToolTips
+                    && row.ToolTipText.StartsWith(row.Text + "\n", StringComparison.Ordinal),
+                    "Search must prioritize the name and expose the original text");
                 row.Selected = row.Focused = true;
                 row.EnsureVisible();
                 var cell = row.Bounds;
+                list.Focus();
+                var originalBounds = host.Bounds;
                 Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 12, cell.Top + cell.Height / 2, 0));
-                await Until(() => !host.Visible && Field<Form?>(host, "_standalonePreview") is { Visible: true }, "Single click did not open independent preview");
+                var side = Field<OfficePreviewPane>(host, "_preview");
                 var preview = Field<Form>(host, "_standalonePreview");
+                Check(host.Visible && list.Focused && side.Visible && Field<string>(side, "_path") == file &&
+                    side.FindForm() == preview && preview != host && preview.Owner == null && host.Bounds == originalBounds,
+                    "A click must open a preview window without changing the list or keyboard focus");
+                await Until(() => Field<bool>(side, "_ready"), "Preview did not render");
+                preview.Activate();
+                await Task.Delay(120);
+                Check(host.Visible && preview.Visible && Form.ActiveForm == preview, "Preview focus dismissed the list");
+                host.Activate();
+                list.Focus();
+                await Task.Delay(80);
+                var document = Field<object>(side, "_document");
+                Call(host, "ProcessCmdKey", new Message(), Keys.Space);
+                await Until(() => !host.Visible && Field<Form?>(host, "_standalonePreview") is { Visible: true }, "Space did not open independent preview");
                 var pane = Field<OfficePreviewPane>(preview, "_pane");
+                Check(pane == side && ReferenceEquals(document, Field<object>(pane, "_document")), "Space reloaded the document");
                 await Until(() => Field<bool>(pane, "_ready"), "Document did not render");
                 Field<Button>(pane, "_back").PerformClick();
                 await Until(() => host.Visible && list.SelectedItems.Count == 1, "Back did not restore selection");
-                Check(query.Text == "Quickstart中键实时预览测试" && ((FileSearchResult)list.SelectedItems[0].Tag!).FullPath == file, "Lost preview origin");
+                Check(query.Text == "Quickstart中键长文件名预览测试" && ((FileSearchResult)list.SelectedItems[0].Tag!).FullPath == file, "Lost preview origin");
                 Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 12, cell.Top + cell.Height / 2, 0));
-                await Until(() => preview.Visible, "Could not preview twice");
+                await Until(() => preview.Visible && host.Visible, "Could not preview twice");
+                Field<Button>(side, "_pin").PerformClick();
+                host.Hide();
+                Check(preview.Visible && preview.TopMost && !host.Visible, "Pinned preview did not survive closing the list");
+                Field<Button>(side, "_pin").PerformClick();
                 Field<Button>(pane, "_close").PerformClick();
                 await Until(() => host.Visible && list.SelectedItems.Count == 1, "Close lost search");
                 if (args.Contains("--live"))

@@ -170,10 +170,11 @@ public sealed class SettingsForm : Form
             FlatStyle = FlatStyle.System,
             Font = new Font(UiFont, 9f)
         };
-        _openWithBox.Items.AddRange(["Total Commander", "资源管理器", "Directory Opus"]);
+        _openWithBox.Items.AddRange(["Total Commander", "资源管理器", "Directory Opus", "RustyFiles"]);
         _openWithBox.SelectedIndex = config.DefaultOpenWith switch
         {
             OpenWith.DirectoryOpus => 2,
+            OpenWith.RustyFiles => 3,
             OpenWith.Explorer => 1,
             _ => 0
         };
@@ -1593,6 +1594,7 @@ public sealed class SettingsForm : Form
         config.DefaultOpenWith = _openWithBox.SelectedIndex switch
         {
             2 => OpenWith.DirectoryOpus,
+            3 => OpenWith.RustyFiles,
             1 => OpenWith.Explorer,
             _ => OpenWith.TotalCommander
         };

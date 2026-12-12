@@ -20,20 +20,23 @@ public static class EverythingIpcProtocol
 {
     public const uint RequestFlags = 0x4 | 0x10 | 0x40; // full path, size, modified
     public const int PageSize = 100;
+    public const int RankingWindow = 5 * PageSize;
 
-    public static byte[] BuildQuery(long replyWindow, uint replyId, string query, uint offset, uint sort = 1)
+    public static byte[] BuildQuery(long replyWindow, uint replyId, string query, uint offset, uint sort = 1,
+        int limit = PageSize)
     {
+        if (limit is < 1 or > RankingWindow) throw new ArgumentOutOfRangeException(nameof(limit));
         if (query.Length > 8192 || query.Contains('\0'))
             throw new ArgumentException("搜索词过长或包含无效字符。");
         var data = new byte[28 + Encoding.Unicode.GetByteCount(query) + 2];
-        uint[] fields = [unchecked((uint)replyWindow), replyId, 0, offset, PageSize, RequestFlags, sort];
+        uint[] fields = [unchecked((uint)replyWindow), replyId, 0, offset, (uint)limit, RequestFlags, sort];
         for (var i = 0; i < fields.Length; i++)
             BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(i * 4), fields[i]);
         Encoding.Unicode.GetBytes(query, data.AsSpan(28));
         return data;
     }
 
-    public static FileSearchPage ParseResults(byte[] data)
+    public static FileSearchPage ParseResults(byte[] data, int limit = PageSize)
     {
         void Require(int at, int length)
         {
@@ -45,7 +48,7 @@ public static class EverythingIpcProtocol
         Require(0, 20);
         var count = U32(4);
         var flags = U32(12);
-        if (count > PageSize || (flags & 4) == 0 || (flags & ~RequestFlags) != 0)
+        if (limit is < 1 or > RankingWindow || count > limit || (flags & 4) == 0 || (flags & ~RequestFlags) != 0)
             throw new InvalidDataException("Everything 返回了不支持的结果格式。");
         var tableEnd = checked(20 + (int)count * 8);
         Require(0, tableEnd);

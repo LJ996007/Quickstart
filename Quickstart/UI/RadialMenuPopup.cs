@@ -1445,7 +1445,7 @@ internal sealed class RadialMenuPopup : Form
                     _items.Add(new ItemSlot
                     {
                         Title = Truncate(recent.Name, 32),
-                        Subtitle = "",
+                        Subtitle = recent.IsDirectory ? FolderPathLabel.ParentName(recent.DisplayPath) : "",
                         Payload = recent,
                         OwnsIcon = false
                     });
@@ -1527,7 +1527,7 @@ internal sealed class RadialMenuPopup : Form
             else if (slot.Payload is WindowsRecentItem recent)
             {
                 QueuePathIcon(slot, recent.LaunchPath, recent.IsDirectory);
-                QueueRecentParent(slot, recent);
+                if (!recent.IsDirectory) QueueRecentParent(slot, recent);
             }
         }
     }
@@ -2531,16 +2531,12 @@ internal sealed class RadialMenuPopup : Form
         }
     }
 
-    private static void ExecuteRecent(WindowsRecentItem item)
+    private void ExecuteRecent(WindowsRecentItem item)
     {
         try
         {
             WindowActivator.AllowAnyForeground();
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
-            {
-                FileName = item.LaunchPath,
-                UseShellExecute = true
-            });
+            _launcher.OpenRecentItem(item);
         }
         catch
         {

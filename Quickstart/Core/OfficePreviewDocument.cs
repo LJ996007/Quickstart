@@ -9,7 +9,7 @@ public sealed record OfficePreviewDocument(string Token, string Kind, string Nam
     public string ResourcePath => $"/document/{Token}.{Kind}";
 
     public static bool IsSupported(string path) => Path.GetExtension(path).ToLowerInvariant() is
-        ".docx" or ".xlsx" or ".xls" or ".pdf" or ".md" or ".markdown" or
+        ".docx" or ".xlsx" or ".xlsm" or ".xls" or ".pdf" or ".md" or ".markdown" or
         ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp" or ".webp" or ".ico";
 
     internal static bool IsImageKind(string kind) => kind is "png" or "jpg" or "jpeg" or "gif" or "bmp" or "webp" or "ico";
@@ -33,7 +33,7 @@ public sealed record OfficePreviewDocument(string Token, string Kind, string Nam
         // A 200 response for a non-PDF also completes navigation in the native viewer.
         if (kind == "pdf" && bytes.AsSpan(0, Math.Min(bytes.Length, 1024)).IndexOf("%PDF-"u8) < 0)
             throw new InvalidDataException("文件不是有效的 PDF。");
-        if (kind is "docx" or "xlsx")
+        if (kind is "docx" or "xlsx" or "xlsm")
         {
             using var zip = new ZipArchive(new MemoryStream(bytes, false), ZipArchiveMode.Read);
             if (zip.Entries.Count > 20000) throw new InvalidDataException("文档结构过大，请用默认程序打开。");

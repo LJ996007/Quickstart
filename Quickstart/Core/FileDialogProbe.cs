@@ -11,7 +11,7 @@ internal static class FileDialogProbe
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
     // IntPtr is not supported by System.Text.Json. Keep the cross-process contract explicit.
-    internal sealed record Result(long Window, uint ProcessId, bool IsWps, bool IsSave, string Title, int[] RuntimeId, long FileNameWindow);
+    internal sealed record Result(long Window, uint ProcessId, bool IsWps, bool IsSave, string Title, int[] RuntimeId, long FileNameWindow, bool IsRustyFiles);
 
     internal static bool HandleCommandLine(string[] args)
     {
@@ -26,7 +26,7 @@ internal static class FileDialogProbe
             var target = FileDialogNavigator.DetectInWorkerAsync(window).GetAwaiter().GetResult();
             if (target != null && target.ProcessId == pid)
                 Console.Write(JsonSerializer.Serialize(new Result(target.Window.ToInt64(), target.ProcessId,
-                    target.IsWps, target.IsSave, target.Title, target.FileNameRuntimeId, target.FileNameWindow.ToInt64())));
+                    target.IsWps, target.IsSave, target.Title, target.FileNameRuntimeId, target.FileNameWindow.ToInt64(), target.IsRustyFiles)));
         }
         catch (OperationCanceledException) { Environment.ExitCode = 2; }
         catch (Exception ex) { Console.Error.WriteLine(ex.GetType().Name); Environment.ExitCode = 1; }
@@ -70,7 +70,7 @@ internal static class FileDialogProbe
                 var result = JsonSerializer.Deserialize<Result>(json);
                 if (result == null || result.Window != source.ToInt64() || result.ProcessId != pid) return null;
                 var target = new FileDialogTarget(source, pid, result.IsWps, result.IsSave, result.Title)
-                    { FileNameRuntimeId = result.RuntimeId, FileNameWindow = new IntPtr(result.FileNameWindow) };
+                    { FileNameRuntimeId = result.RuntimeId, FileNameWindow = new IntPtr(result.FileNameWindow), IsRustyFiles = result.IsRustyFiles };
                 return FileDialogNavigator.IsLiveWindow(target) ? target : null;
             }
             catch (OperationCanceledException)
