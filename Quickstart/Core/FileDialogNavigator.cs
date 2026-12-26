@@ -62,13 +62,7 @@ public static partial class FileDialogNavigator
         {
             GetWindowThreadProcessId(source, out var pid);
             using var process = Process.GetProcessById((int)pid);
-            if (IsRustyFilesWindow(process, name.ToString()))
-            {
-                // RustyFiles owns both the manager and picker in one process. Its dialog
-                // provider disables the calling window and sets it as the picker's owner.
-                var owner = GetWindow(source, 4); // GW_OWNER
-                return owner != IntPtr.Zero && GetProcessId(owner) != pid && !IsWindowEnabled(owner);
-            }
+            if (IsRustyFilesPickerWindow(process, source)) return true;
             if (!WpsProcesses.Contains(process.ProcessName)) return false;
             // Some WPS Qt pickers paint their title without exposing a native caption.
             // Admit only the Qt window class for that case; Detect still requires the
@@ -116,7 +110,7 @@ public static partial class FileDialogNavigator
         var wps = WpsProcesses.Contains(process.ProcessName);
         var className = new StringBuilder(256);
         GetClassName(source, className, className.Capacity);
-        if (IsRustyFilesWindow(process, className.ToString()))
+        if (IsRustyFilesPickerWindow(process, source))
         {
             var root = AutomationElement.FromHandle(source);
             var pickerName = RustyPickerNameField(root);

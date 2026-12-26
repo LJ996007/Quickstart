@@ -7,6 +7,12 @@ internal static class AppReleaseNotes
     private static readonly ReleaseNote[] Releases =
     [
         new(
+            "1.0.32",
+            "2026-12-26",
+            [
+                "修复 RustyFiles 1.3.4 更新窗口类名后，打开和另存为窗口下方不显示目录快捷条的问题。"
+            ]),
+        new(
             "1.0.31",
             "2026-12-26",
             [

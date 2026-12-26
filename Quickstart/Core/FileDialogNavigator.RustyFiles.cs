@@ -6,8 +6,14 @@ using System.Windows.Automation;
 
 public static partial class FileDialogNavigator
 {
-    private static bool IsRustyFilesWindow(Process process, string className) =>
-        className == "Zed::Window" && process.ProcessName.Equals("rustyfiles", StringComparison.OrdinalIgnoreCase);
+    private static bool IsRustyFilesPickerWindow(Process process, IntPtr window)
+    {
+        // RustyFiles changed its GPUI class from Zed::Window to GPUI::Window in 1.3.x.
+        // Its picker, unlike the manager, disables the external window that owns it.
+        if (!process.ProcessName.Equals("rustyfiles", StringComparison.OrdinalIgnoreCase)) return false;
+        var owner = GetWindow(window, 4); // GW_OWNER
+        return owner != IntPtr.Zero && GetProcessId(owner) != process.Id && !IsWindowEnabled(owner);
+    }
 
     // Owned windows (including our attached bar) can be UIA descendants of the picker.
     private static AutomationElementCollection RustyPickerEdits(AutomationElement root) =>
@@ -20,12 +26,14 @@ public static partial class FileDialogNavigator
         var bounds = root.Current.BoundingRectangle;
         foreach (AutomationElement edit in RustyPickerEdits(root))
         {
-            // GPUI exposes the picker footer as one wide, writable edit below the file list.
-            // It also exposes the toolbar edits, all at the top of the same window.
+            // The dedicated provider identifies the filename directly, even in narrow dialogs.
+            // Older GPUI trees expose anonymous edits, including toolbar edits at the top.
+            if (!IsVisible(edit) || !edit.Current.IsEnabled || !edit.TryGetCurrentPattern(ValuePattern.Pattern, out var value)
+                || ((ValuePattern)value).Current.IsReadOnly) continue;
+            if (edit.Current.AutomationId == "1001") return edit;
             var rect = edit.Current.BoundingRectangle;
-            if (rect.Top > bounds.Top + bounds.Height * 0.65 && rect.Width > bounds.Width / 2
-                && IsVisible(edit) && edit.Current.IsEnabled && edit.TryGetCurrentPattern(ValuePattern.Pattern, out var value)
-                && !((ValuePattern)value).Current.IsReadOnly) return edit;
+            if (root.Current.ClassName is "Zed::Window" or "GPUI::Window"
+                && rect.Top > bounds.Top + bounds.Height * 0.65 && rect.Width > bounds.Width / 2) return edit;
         }
         return null;
     }
