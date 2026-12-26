@@ -11,8 +11,8 @@ public sealed partial class FileSearchPopup : Form
     private readonly ProcessLauncher _launcher;
     private readonly EverythingSearchClient _client = new();
     private readonly SearchQueryBox _query = new() { Dock = DockStyle.Fill, CueText = "搜索本机文件、文件夹（支持 Everything 搜索语法）" };
-    private readonly ComboBox _filter = new FileSearchComboBox { AccessibleName = "文件类型" };
-    private readonly ComboBox _sort = new FileSearchComboBox { AccessibleName = "排序方式" };
+    private readonly ComboBox _filter = new RoundedComboBox { AccessibleName = "文件类型" };
+    private readonly ComboBox _sort = new RoundedComboBox { AccessibleName = "排序方式" };
     private readonly ListView _results = new FileSearchListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true,
         MultiSelect = false, HideSelection = false, ShowItemToolTips = true, BorderStyle = BorderStyle.None,
         OwnerDraw = true, HeaderStyle = ColumnHeaderStyle.Nonclickable, BackColor = UiTheme.Card, ForeColor = UiTheme.TextPrimary };
@@ -32,10 +32,21 @@ public sealed partial class FileSearchPopup : Form
     private readonly ImageList _icons = new() { ColorDepth = ColorDepth.Depth32Bit, ImageSize = new Size(20, 20) };
     private readonly ContextMenuStrip _menu = new();
     private readonly OfficePreviewPane _preview = new() { Dock = DockStyle.Fill, Margin = Padding.Empty };
-    private readonly ResultPreview? _sidePreview;
-    private readonly SplitContainer _split = new() { Dock = DockStyle.Fill, FixedPanel = FixedPanel.Panel1, BackColor = UiTheme.BorderSubtle };
-    private readonly CheckBox _previewEnabled = new() { Text = "预览", Checked = true, Appearance = Appearance.Button,
-        FlatStyle = FlatStyle.Flat, TextAlign = ContentAlignment.MiddleCenter, AccessibleName = "文件预览" };
+    private readonly Panel _contentHost = new() { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = UiTheme.Card };
+    private readonly Panel _previewSplitter = new() { Dock = DockStyle.Left, Width = 5, Cursor = Cursors.VSplit, Visible = false, BackColor = UiTheme.Card };
+    private readonly Panel _previewHost = new() { Dock = DockStyle.Fill, Visible = false, BackColor = UiTheme.Card };
+    private readonly System.Windows.Forms.Timer _previewDebounce = new() { Interval = 70 };
+    private bool _previewExpanded;
+    private bool _previewWarm;
+    private bool _draggingOut;
+    private bool _splitting;
+    private int _splitStartX;
+    private int _splitStartListWidth;
+    private int _listLogicalWidth = 440;
+    private Size? _prePreviewBoundsSize;
+    private string? _activePreviewPath;
+    private FileSearchResult? _pendingPreviewFile;
+    private readonly CheckBox _previewEnabled = new FileSearchToggle { Text = "预览", Checked = true, AccessibleName = "文件预览" };
     private readonly TableLayoutPanel _layout = new() { Dock = DockStyle.Fill, RowCount = 6, ColumnCount = 1 };
     private readonly TableLayoutPanel _header = new() { Dock = DockStyle.Fill, ColumnCount = 4 };
     private readonly FileSearchIconButton _pin = new(FileSearchGlyph.Pin, "置顶");
@@ -46,9 +57,6 @@ public sealed partial class FileSearchPopup : Form
     private readonly FileSearchIconButton _close = new(FileSearchGlyph.Close, "关闭");
     private readonly ToolTip _toolTip = new();
     private bool _layoutReady;
-    private bool _adjustingLayout;
-    private readonly System.Windows.Forms.Timer _previewDelay = new() { Interval = 75 };
-    private bool _selectionPending;
     private CancellationTokenSource? _searchCts;
     private int _revision;
     private uint _offset;
@@ -86,12 +94,11 @@ public sealed partial class FileSearchPopup : Form
         Font = UiTheme.CreateFont(9.5f);
         AutoScaleMode = AutoScaleMode.Dpi;
         AutoScaleDimensions = new SizeF(96, 96);
-        ClientSize = new Size(1180, 720);
+        ClientSize = new Size(900, 720);
         MinimumSize = new Size(720, 420);
         FormBorderStyle = FormBorderStyle.None;
         FormStyler.DisablePopupTransitions(this);
-        BackColor = UiTheme.Surface;
-        ForeColor = UiTheme.TextPrimary;
+        FormStyler.ApplyPopupFrame(this);
         DoubleBuffered = true;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
@@ -116,12 +123,13 @@ public sealed partial class FileSearchPopup : Form
         _pin.Click += (_, _) =>
         {
             TopMost = !TopMost;
-            _pin.BackColor = TopMost ? UiTheme.SelectionFill : UiTheme.Surface;
+            if (_standalonePreview is { Alongside: true }) _standalonePreview.SyncTopMost();
+            _pin.BackColor = TopMost ? UiTheme.SelectionFill : UiTheme.Card;
             _pin.AccessibleName = TopMost ? "取消置顶" : "置顶";
             _toolTip.SetToolTip(_pin, _pin.AccessibleName);
             _pin.Invalidate();
         };
-        _title.Font = UiTheme.CreateFont(12f, FontStyle.Bold);
+        _title.Font = UiTheme.CreateWindowTitleFont();
         _header.MouseDown += BeginWindowDrag;
         _title.MouseDown += BeginWindowDrag;
         _header.DoubleClick += (_, _) => ToggleMaximize();
@@ -135,7 +143,6 @@ public sealed partial class FileSearchPopup : Form
         _top.Controls.Add(_filter, 1, 0);
         _top.Controls.Add(_sort, 2, 0);
         _top.Controls.Add(_previewEnabled, 3, 0);
-        _previewEnabled.FlatAppearance.BorderSize = 0;
         _footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         for (var i = 0; i < 3; i++) _footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _external.Click += async (_, _) => await OpenExternalAsync();
@@ -165,21 +172,33 @@ public sealed partial class FileSearchPopup : Form
         _layout.Controls.Add(_dialogMode, 0, 1);
         _layout.Controls.Add(_top, 0, 2);
         _layout.Controls.Add(_navigation, 0, 3);
-        _split.Panel1.Controls.Add(_results);
-        if (!_compact)
-        {
-            _preview.OpenRequested += (_, _) => RunAction(OpenSelected);
-            _split.Panel2.Controls.Add(_preview);
-            _preview.EscapeRequested += (_, _) => Hide();
-        }
-        _split.Panel1.BackColor = _split.Panel2.BackColor = UiTheme.Card;
-        _split.Panel2.Paint += PaintPreviewDivider;
-        _layout.Controls.Add(_split, 0, 4);
+        _results.Margin = Padding.Empty;
+        _preview.UseEmbeddedToolbar();
+        _preview.OpenRequested += (_, _) => RunAction(OpenSelected);
+        _preview.NavigatePreviousRequested += (_, _) => StepPreview(-1);
+        _preview.NavigateNextRequested += (_, _) => StepPreview(+1);
+        _preview.DetachRequested += (_, _) => ShowStandalonePreview();
+        _preview.CloseRequested += (_, _) => CollapsePreview(focusList: true);
+        _preview.EscapeRequested += (_, _) => CollapsePreview(focusList: true);
+        _previewHost.Controls.Add(_preview);
+        _contentHost.Controls.Add(_previewHost);
+        _contentHost.Controls.Add(_previewSplitter);
+        _contentHost.Controls.Add(_results);
+        _layout.Controls.Add(_contentHost, 0, 4);
         _layout.Controls.Add(_footer, 0, 5);
         Controls.Add(_layout);
-        if (_compact)
-            _sidePreview = new ResultPreview(this, _results, EnsureStandalonePreview(), _status,
-                _ => RememberPreviewSearch(), ShowStandalonePreview);
+        _previewSplitter.Paint += PaintPreviewSplitter;
+        _previewSplitter.MouseDown += BeginPreviewSplit;
+        _previewSplitter.MouseMove += MovePreviewSplit;
+        _previewSplitter.MouseUp += EndPreviewSplit;
+        _previewSplitter.MouseCaptureChanged += (_, _) => { if (!_previewSplitter.Capture) _splitting = false; };
+        _previewDebounce.Tick += (_, _) =>
+        {
+            _previewDebounce.Stop();
+            var pending = _pendingPreviewFile;
+            _pendingPreviewFile = null;
+            if (pending != null && Visible && CanPreview) ShowEmbeddedPreview(pending);
+        };
         _results.Columns.Add("名称", 250);
         _results.Columns.Add("所在文件夹", 330);
         _results.Columns.Add("大小", 85);
@@ -206,36 +225,34 @@ public sealed partial class FileSearchPopup : Form
         _debounce.Tick += async (_, _) => { _debounce.Stop(); await SearchAsync(); };
         _previous.Click += async (_, _) => { _offset -= EverythingIpcProtocol.PageSize; await SearchAsync(); };
         _next.Click += async (_, _) => { _offset += EverythingIpcProtocol.PageSize; await SearchAsync(); };
+        _results.ItemDrag += OnResultItemDrag;
         _results.MouseDoubleClick += (_, e) =>
         {
-            CancelPreviewDelay();
-            if (e.Button == MouseButtons.Left && _results.GetItemAt(e.X, e.Y) != null) RunAction(OpenSelected);
-        };
-        _results.SelectedIndexChanged += (_, _) =>
-        {
-            if (_compact || _selectionPending || !Visible || !IsHandleCreated) return;
-            _selectionPending = true;
-            // comctl32 deselects the old row before selecting the new one.
-            // Read the final selection once, without navigating through a blank page.
-            BeginInvoke(() =>
+            if (e.Button == MouseButtons.Left && _results.GetItemAt(e.X, e.Y) != null)
             {
-                _selectionPending = false;
-                if (!Visible || IsDisposed) return;
-                if (_results.Focused || Selected == null) SchedulePreview();
-            });
+                CancelPendingPreview();
+                RunAction(OpenSelected);
+            }
+        };
+        _results.MouseUp += (_, e) =>
+        {
+            if (e.Button == MouseButtons.XButton1) _ = GoBackAsync();
         };
         _results.MouseClick += (_, e) => { if (e.Button != MouseButtons.Left || _results.GetItemAt(e.X, e.Y) == null) return;
-            if (_compact && ModifierKeys.HasFlag(Keys.Control)) RunAction(LocateSelected); else PreviewSelected(); };
-        _results.KeyUp += (_, e) => { if (e.KeyCode is Keys.Up or Keys.Down or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown) PreviewSelected(); };
-        _previewDelay.Tick += (_, _) => PreviewSelected();
-        _previewEnabled.CheckedChanged += (_, _) => UpdatePreviewLayout();
-        _dialogMode.CheckedChanged += (_, _) => UpdatePreviewLayout();
+            if (_compact && ModifierKeys.HasFlag(Keys.Control)) RunAction(LocateSelected); else PreviewSelected(immediate: true); };
+        _results.KeyUp += (_, e) => { if (e.KeyCode is Keys.Up or Keys.Down or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown) PreviewSelected(immediate: false); };
+        _previewEnabled.CheckedChanged += (_, _) =>
+        {
+            UpdatePreviewToggle();
+            if (_previewEnabled.Checked) PreviewSelected(immediate: true);
+        };
+        _dialogMode.CheckedChanged += (_, _) => UpdatePreviewToggle();
         _query.KeyDown += (_, e) =>
         {
             if (!_query.Composing && e.KeyCode == Keys.Down && _results.Items.Count > 0)
             {
                 _results.Focus(); _results.Items[0].Selected = true; _results.Items[0].Focused = true;
-                PreviewSelected();
+                PreviewSelected(immediate: false);
                 e.SuppressKeyPress = true;
             }
         };
@@ -256,7 +273,7 @@ public sealed partial class FileSearchPopup : Form
         _results.MouseDown += (_, e) =>
         {
             if (e.Button != MouseButtons.Right) return;
-            _sidePreview?.Reset();
+            CancelPendingPreview();
             _results.SelectedItems.Clear();
             var item = _results.GetItemAt(e.X, e.Y);
             if (item != null) item.Selected = true;
@@ -276,17 +293,21 @@ public sealed partial class FileSearchPopup : Form
             if (Visible || Disposing || IsDisposed) return;
             _debounce.Stop(); _searchCts?.Cancel(); _revision++;
             _dialogProbe?.Cancel();
-            CancelPreviewDelay();
-            if (_sidePreview != null) _sidePreview.Reset(); else _preview.Clear();
+            Application.Idle -= WarmPreviewOnIdle;
+            CancelPendingPreview();
+            if (_returnFromPreview == null)
+            {
+                _activePreviewPath = null;
+                _preview.Clear();
+                if (_previewExpanded) SetPreviewExpanded(false, resizeWindow: false);
+            }
         };
         if (_compact) ConfigureMiddleSearch();
         foreach (var panel in new[] { _navigation, _header, _footer, _top, _layout }) panel.ResumeLayout(false);
         _layoutReady = true;
         ApplyScaledLayout();
         ResumeLayout(true);
-        UpdatePreviewLayout();
-        if (!_compact) _split.SplitterDistance = Math.Max(0, (int)(_split.Width * .55));
-        SizeChanged += (_, _) => { if (_layoutReady) UpdatePreviewLayout(); };
+        UpdatePreviewToggle();
     }
 
     private int S(int value) => (int)Math.Round(value * DeviceDpi / 96d);
@@ -302,17 +323,17 @@ public sealed partial class FileSearchPopup : Form
             return;
         }
         Padding = new Padding(S(6));
-        _layout.Padding = new Padding(S(14), S(6), S(14), S(10));
+        _layout.Padding = new Padding(S(8), 0, S(8), S(2));
         _layout.Margin = Padding.Empty;
         foreach (var row in new[] { 0, 2, 5 }) _layout.RowStyles[row].Height = S(48);
         _layout.RowStyles[3].Height = _folder == null ? 0 : S(48);
         foreach (var panel in new[] { _header, _top, _navigation }) panel.Margin = new Padding(0, 0, 0, S(12));
-        _footer.Margin = new Padding(0, S(12), 0, 0);
-        _split.Margin = Padding.Empty;
-        _split.SplitterWidth = S(12);
-        _split.BackColor = UiTheme.Surface;
-        _split.Panel2.Padding = new Padding(S(12), 0, 0, 0);
-        _header.ColumnStyles[1].Width = _header.ColumnStyles[2].Width = _header.ColumnStyles[3].Width = S(36);
+        _layout.RowStyles[0].Height = S(UiTheme.TitleButtonHeight) + S(9);
+        _layout.RowStyles[5].Height = S(42);
+        _header.Margin = new Padding(0, 0, 0, S(9));
+        _footer.Margin = new Padding(0, S(6), 0, 0);
+        _header.ColumnStyles[1].Width = S(UiTheme.TitleButtonWidth);
+        _header.ColumnStyles[2].Width = _header.ColumnStyles[3].Width = S(UiTheme.TitleButtonWidth) + S(UiTheme.TitleButtonGap);
         foreach (var combo in new[] { _filter, _sort })
         {
             combo.Margin = new Padding(S(8), 0, 0, 0);
@@ -325,14 +346,13 @@ public sealed partial class FileSearchPopup : Form
         _sort.Width = S(128);
         _previewEnabled.Size = new Size(S(64), S(36));
         _previewEnabled.Margin = new Padding(S(8), 0, 0, 0);
-        _previewEnabled.FlatAppearance.MouseOverBackColor = UiTheme.ButtonHoverFill;
-        _previewEnabled.FlatAppearance.MouseDownBackColor = UiTheme.ButtonPressedFill;
         foreach (var button in new[] { _previous, _next, _external, _returnToSearch }) StyleTextButton(button);
         _previous.Margin = _next.Margin = _external.Margin = new Padding(S(8), 0, 0, 0);
         _back.Size = _up.Size = new Size(S(36), S(36));
         _back.Margin = _up.Margin = _returnToSearch.Margin = new Padding(0, 0, S(8), 0);
         _back.AutoSize = _up.AutoSize = false;
-        _title.Margin = _maximize.Margin = _close.Margin = Padding.Empty;
+        _title.Margin = _pin.Margin = Padding.Empty;
+        _maximize.Margin = _close.Margin = new Padding(S(UiTheme.TitleButtonGap), 0, 0, 0);
         _results.Margin = Padding.Empty;
         _dialogMode.Margin = new Padding(0, 0, 0, _dialogMode.Visible ? S(12) : 0);
         ResumeLayout(true);
@@ -344,14 +364,8 @@ public sealed partial class FileSearchPopup : Form
         button.AutoSize = false;
         button.MinimumSize = Size.Empty;
         button.Size = new Size(Math.Max(S(64), TextRenderer.MeasureText(button.Text, Font).Width + S(24)), S(36));
-        UiTheme.StyleFlatButton(button, UiTheme.Surface);
+        UiTheme.StyleFlatButton(button, UiTheme.Card);
         button.ForeColor = UiTheme.TextSecondary;
-    }
-
-    private void PaintPreviewDivider(object? sender, PaintEventArgs e)
-    {
-        using var pen = new Pen(UiTheme.BorderSubtle);
-        e.Graphics.DrawLine(pen, 0, 0, 0, _split.Panel2.Height);
     }
 
     private void DrawResultHeader(object? sender, DrawListViewColumnHeaderEventArgs e)
@@ -389,8 +403,16 @@ public sealed partial class FileSearchPopup : Form
 
     private void DrawResultCell(Graphics graphics, ListViewItem item, int column, Rectangle cell)
     {
-        using var background = new SolidBrush(item.Selected ? UiTheme.SelectionFill : UiTheme.Card);
+        var isPreviewing = _previewExpanded && item.Tag is FileSearchResult r && !string.IsNullOrEmpty(_activePreviewPath)
+            && string.Equals(r.FullPath, _activePreviewPath, StringComparison.OrdinalIgnoreCase);
+        var isSelected = item.Selected || isPreviewing;
+        using var background = new SolidBrush(isSelected ? UiTheme.SelectionFill : UiTheme.Card);
         graphics.FillRectangle(background, cell);
+        if (column == 0 && isPreviewing)
+        {
+            using var bar = new SolidBrush(UiTheme.Accent);
+            graphics.FillRectangle(bar, cell.Left, cell.Top + S(4), Math.Max(2, S(3)), Math.Max(4, cell.Height - S(8)));
+        }
         var bounds = Rectangle.Inflate(cell, -S(10), 0);
         if (column == 0)
         {
@@ -418,7 +440,7 @@ public sealed partial class FileSearchPopup : Form
             text = label;
         }
         TextRenderer.DrawText(graphics, text, Font, bounds,
-            item.Selected ? UiTheme.AccentText : column == 0 ? UiTheme.TextPrimary : UiTheme.TextSecondary,
+            isSelected ? UiTheme.AccentText : column == 0 ? UiTheme.TextPrimary : UiTheme.TextSecondary,
             TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine |
             (column == 0 ? TextFormatFlags.NoPadding : TextFormatFlags.EndEllipsis));
         if (column == 0 && item.Focused && _results.Focused && ShowFocusCues)
@@ -446,7 +468,7 @@ public sealed partial class FileSearchPopup : Form
         base.OnDpiChanged(e);
         ApplyScaledLayout();
         FitToWorkingArea(Screen.FromControl(this));
-        UpdatePreviewLayout();
+        ResizeColumns();
     }
 
     protected override void OnLoad(EventArgs e)
@@ -456,7 +478,7 @@ public sealed partial class FileSearchPopup : Form
         _metricsDpi = 0;
         ApplyScaledLayout();
         FitToWorkingArea(Screen.FromControl(this));
-        UpdatePreviewLayout();
+        ResizeColumns();
     }
 
     private void FitToWorkingArea(Screen screen)
@@ -471,19 +493,6 @@ public sealed partial class FileSearchPopup : Form
             Math.Clamp(Top, area.Top, Math.Max(area.Top, area.Bottom - Height)));
     }
 
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        using var border = new Pen(UiTheme.Border);
-        if (_compact)
-        {
-            using var path = FormStyler.CreateRoundedPath(new Rectangle(0, 0, Width - 1, Height - 1), S(FormStyler.StandardCornerRadius));
-            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            e.Graphics.DrawPath(border, path);
-        }
-        else e.Graphics.DrawRectangle(border, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
-    }
-
     protected override void OnTextChanged(EventArgs e)
     {
         base.OnTextChanged(e);
@@ -492,6 +501,16 @@ public sealed partial class FileSearchPopup : Form
 
     protected override void WndProc(ref Message m)
     {
+        if (m.Msg == 0x0319) // WM_APPCOMMAND
+        {
+            var cmd = (int)((m.LParam.ToInt64() >> 16) & 0xFFF);
+            if (cmd == 1) // APPCOMMAND_BROWSER_BACKWARD
+            {
+                _ = GoBackAsync();
+                m.Result = (IntPtr)1;
+                return;
+            }
+        }
         base.WndProc(ref m);
         if (_compact || m.Msg != 0x84 || m.Result != (IntPtr)1 || WindowState == FormWindowState.Maximized) return;
         var packed = m.LParam.ToInt64();
@@ -509,62 +528,257 @@ public sealed partial class FileSearchPopup : Form
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 
-    private bool CanPreview => Visible && !_split.Panel2Collapsed && _previewEnabled.Checked && !UseDialog && !_detectingDialog && !_dialogDetectionFailed;
+    private bool CanPreview => Visible && _previewEnabled.Checked && !UseDialog && !_detectingDialog && !_dialogDetectionFailed;
 
     internal Task WarmPreviewIfPreviouslyUsedAsync() => _previewEnabled.Checked
         ? _preview.WarmUpIfPreviouslyUsedAsync() : Task.CompletedTask;
 
-    private void SchedulePreview()
+    private void OnResultItemDrag(object? sender, ItemDragEventArgs e)
     {
-        _previewDelay.Stop();
-        if (CanPreview && Selected is { IsFolder: false } file)
-        {
-            if (_preview.SelectFile(file.FullPath)) _previewDelay.Start();
-        }
-        else _preview.Clear();
+        if (e.Button != MouseButtons.Left || e.Item is not ListViewItem { Tag: FileSearchResult result }) return;
+        if (!File.Exists(result.FullPath) && !Directory.Exists(result.FullPath)) return;
+        CancelPendingPreview();
+        var data = new DataObject(DataFormats.FileDrop, new[] { result.FullPath });
+        _draggingOut = true;
+        try { _results.DoDragDrop(data, DragDropEffects.Copy); }
+        finally { _draggingOut = false; }
     }
 
-    private void PreviewSelected()
+    private void PaintPreviewSplitter(object? sender, PaintEventArgs e)
     {
-        _previewDelay.Stop();
-        if (_sidePreview != null)
-        {
-            if (!UseDialog && !_detectingDialog && !_dialogDetectionFailed) _sidePreview.Show(Selected);
-            return;
-        }
-        if (CanPreview && Selected is { IsFolder: false } file) _ = _preview.PreviewAsync(file.FullPath);
-        else _preview.Clear();
+        e.Graphics.Clear(UiTheme.Card);
+        var x = _previewSplitter.Width / 2;
+        using var pen = new Pen(UiTheme.BorderSubtle);
+        e.Graphics.DrawLine(pen, x, 0, x, _previewSplitter.Height);
     }
 
-    private void UpdatePreviewLayout()
+    private void BeginPreviewSplit(object? sender, MouseEventArgs e)
     {
-        if (_compact && UseDialog) _sidePreview?.Reset();
-        if (!_layoutReady || _adjustingLayout || _compact) return;
-        _adjustingLayout = true;
-        try
+        if (e.Button != MouseButtons.Left || !_previewExpanded) return;
+        _splitting = true;
+        _splitStartX = _previewSplitter.PointToScreen(e.Location).X;
+        _splitStartListWidth = _results.Width;
+        _previewSplitter.Capture = true;
+    }
+
+    private void MovePreviewSplit(object? sender, MouseEventArgs e)
+    {
+        if (!_splitting || !_previewSplitter.Capture) return;
+        var dx = _previewSplitter.PointToScreen(e.Location).X - _splitStartX;
+        var minW = S(260);
+        var maxW = Math.Max(minW, _contentHost.ClientSize.Width - S(340));
+        var next = Math.Clamp(_splitStartListWidth + dx, minW, maxW);
+        if (_results.Width != next)
         {
-            var wasCollapsed = _split.Panel2Collapsed;
-            var collapse = !_previewEnabled.Checked || UseDialog || _split.Width < S(840);
-            _split.Panel1MinSize = _split.Panel2MinSize = 0;
-            _split.Panel2Collapsed = collapse;
-            if (!collapse)
-            {
-                _split.SplitterDistance = Math.Clamp(_split.SplitterDistance, S(420), Math.Max(S(420), _split.Width - S(320) - _split.SplitterWidth));
-                _split.Panel1MinSize = S(420);
-                _split.Panel2MinSize = S(320);
-            }
-            _previewEnabled.BackColor = _previewEnabled.Checked ? UiTheme.SelectionFill : UiTheme.Surface;
-            _previewEnabled.ForeColor = _previewEnabled.Checked ? UiTheme.AccentText : UiTheme.TextSecondary;
-            _toolTip.SetToolTip(_previewEnabled, _split.Width < S(840) ? "窗口加宽后显示预览" : "显示文件预览");
-            if (collapse) { _previewDelay.Stop(); _preview.Clear(); }
-            else if (CanPreview)
-            {
-                _ = _preview.WarmUpAsync();
-                if (wasCollapsed) SchedulePreview();
-            }
+            _results.Width = next;
+            _listLogicalWidth = (int)Math.Round(next * 96d / DeviceDpi);
             ResizeColumns();
         }
-        finally { _adjustingLayout = false; }
+    }
+
+    private void EndPreviewSplit(object? sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        _splitting = false;
+        _previewSplitter.Capture = false;
+    }
+
+    private void CancelPendingPreview()
+    {
+        _previewDebounce.Stop();
+        _pendingPreviewFile = null;
+    }
+
+    private void PreviewSelected(bool immediate = true)
+    {
+        CancelPendingPreview();
+        if (!CanPreview) return;
+        if (Selected is not { IsFolder: false } file)
+        {
+            UpdatePreviewNavigationState();
+            return;
+        }
+        if (immediate) ShowEmbeddedPreview(file);
+        else
+        {
+            _pendingPreviewFile = file;
+            _previewDebounce.Start();
+        }
+    }
+
+    private void ShowEmbeddedPreview(FileSearchResult file)
+    {
+        CancelPendingPreview();
+        if (!CanPreview || file.IsFolder) return;
+        if (!FilePreviewPopup.CanPreviewFile(file, out var reason))
+        {
+            _status.Text = reason;
+            if (_previewExpanded)
+            {
+                _activePreviewPath = null;
+                _preview.Clear(reason);
+                _results.Invalidate();
+                UpdatePreviewNavigationState();
+            }
+            return;
+        }
+        if (string.Equals(_activePreviewPath, file.FullPath, StringComparison.OrdinalIgnoreCase) && _previewExpanded)
+        {
+            UpdatePreviewNavigationState();
+            return;
+        }
+        _activePreviewPath = file.FullPath;
+        if (!_previewExpanded)
+            SetPreviewExpanded(true, resizeWindow: true);
+        _results.Invalidate();
+        UpdatePreviewNavigationState();
+        _ = _preview.PreviewAsync(file.FullPath);
+    }
+
+    private void SetPreviewExpanded(bool expanded, bool resizeWindow)
+    {
+        if (_previewExpanded == expanded && _previewHost.Visible == expanded) return;
+        _previewExpanded = expanded;
+        _previewSplitter.Visible = expanded;
+        _previewHost.Visible = expanded;
+        _results.Dock = expanded ? DockStyle.Left : DockStyle.Fill;
+        if (resizeWindow && Visible)
+        {
+            if (_compact)
+            {
+                FitMiddleSearch();
+                if (expanded)
+                {
+                    var listW = Math.Clamp(S(_listLogicalWidth), S(280), Math.Max(S(280), _contentHost.ClientSize.Width * 45 / 100));
+                    _results.Width = listW;
+                }
+            }
+            else
+            {
+                var area = Screen.FromControl(this).WorkingArea;
+                if (expanded)
+                {
+                    if (WindowState == FormWindowState.Normal)
+                    {
+                        _prePreviewBoundsSize ??= Size;
+                        var targetW = Math.Min(area.Width - S(16), Math.Max(Width, S(1320)));
+                        var targetH = Math.Min(area.Height - S(16), Math.Max(Height, S(780)));
+                        var left = Math.Clamp(Left, area.Left + S(8), Math.Max(area.Left + S(8), area.Right - S(8) - targetW));
+                        var top = Math.Clamp(Top, area.Top + S(8), Math.Max(area.Top + S(8), area.Bottom - S(8) - targetH));
+                        Bounds = new Rectangle(left, top, targetW, targetH);
+                    }
+                    var listW = Math.Clamp(S(_listLogicalWidth), S(300), Math.Max(S(300), _contentHost.ClientSize.Width * 44 / 100));
+                    _results.Width = listW;
+                }
+                else if (WindowState == FormWindowState.Normal && _prePreviewBoundsSize is { } saved)
+                {
+                    _prePreviewBoundsSize = null;
+                    Size = new Size(Math.Min(saved.Width, area.Width), Math.Min(saved.Height, area.Height));
+                }
+            }
+        }
+        else if (expanded)
+        {
+            var listW = Math.Clamp(S(_listLogicalWidth), S(280), Math.Max(S(280), _contentHost.ClientSize.Width * 44 / 100));
+            _results.Width = listW;
+        }
+        ResizeColumns();
+    }
+
+    private void CollapsePreview(bool focusList)
+    {
+        CancelPendingPreview();
+        _activePreviewPath = null;
+        _preview.Clear("选择文件预览");
+        if (_previewExpanded)
+            SetPreviewExpanded(false, resizeWindow: true);
+        _results.Invalidate();
+        if (focusList && Visible) _results.Focus();
+    }
+
+    private void WarmPreviewFor(FileSearchPage page)
+    {
+        if (_previewWarm || !CanPreview || !page.Items.Any(item => !item.IsFolder && OfficePreviewDocument.IsSupported(item.FullPath))) return;
+        Application.Idle -= WarmPreviewOnIdle;
+        Application.Idle += WarmPreviewOnIdle;
+    }
+
+    private void WarmPreviewOnIdle(object? sender, EventArgs e)
+    {
+        Application.Idle -= WarmPreviewOnIdle;
+        if (!Visible || Disposing || IsDisposed) return;
+        _previewWarm = true;
+        _ = _preview.WarmUpAsync();
+    }
+
+    private List<int> PreviewableRowIndices()
+    {
+        var indices = new List<int>();
+        for (var i = 0; i < _results.Items.Count; i++)
+        {
+            if (_results.Items[i].Tag is FileSearchResult r && !r.IsFolder && FilePreviewPopup.CanPreviewFile(r, out _))
+                indices.Add(i);
+        }
+        return indices;
+    }
+
+    private void UpdatePreviewNavigationState()
+    {
+        var indices = PreviewableRowIndices();
+        var currentIndex = _results.SelectedItems.Count > 0 ? _results.SelectedIndices[0] : -1;
+        var pos = indices.IndexOf(currentIndex);
+        var canPrev = pos > 0 || (pos < 0 && indices.Any(i => i < currentIndex));
+        var canNext = (pos >= 0 && pos < indices.Count - 1) || (pos < 0 && indices.Any(i => i > currentIndex));
+        _preview.SetNavigationState(true, canPrev, canNext);
+        if (_standalonePreview is { IsDisposed: false, Visible: true })
+            _standalonePreview.SetNavigationState(true, canPrev, canNext);
+    }
+
+    private void StepPreview(int delta)
+    {
+        var indices = PreviewableRowIndices();
+        if (indices.Count == 0) return;
+        var currentIndex = _results.SelectedItems.Count > 0 ? _results.SelectedIndices[0] : -1;
+        int targetIndex;
+        var pos = indices.IndexOf(currentIndex);
+        if (pos >= 0)
+        {
+            var nextPos = pos + delta;
+            if (nextPos < 0 || nextPos >= indices.Count) return;
+            targetIndex = indices[nextPos];
+        }
+        else
+        {
+            targetIndex = delta > 0
+                ? indices.FirstOrDefault(i => i > currentIndex, -1)
+                : indices.LastOrDefault(i => i < currentIndex, -1);
+            if (targetIndex < 0) return;
+        }
+
+        _results.SelectedItems.Clear();
+        var item = _results.Items[targetIndex];
+        item.Selected = true;
+        item.Focused = true;
+        item.EnsureVisible();
+        if (item.Tag is not FileSearchResult file) return;
+
+        if (_standalonePreview is { IsDisposed: false, Visible: true })
+        {
+            RememberPreviewSearch();
+            _standalonePreview.ShowFile(file.FullPath, Bounds);
+            UpdatePreviewNavigationState();
+        }
+        else
+        {
+            ShowEmbeddedPreview(file);
+        }
+    }
+
+    private void UpdatePreviewToggle()
+    {
+        _previewEnabled.Enabled = !UseDialog && !_dialogDetectionFailed;
+        _toolTip.SetToolTip(_previewEnabled, "单击文件或按方向键时在右侧分栏预览（空格弹出独立窗口）");
+        if (!CanPreview) CollapsePreview(focusList: false);
     }
 
     private void ResizeColumns()
@@ -595,14 +809,14 @@ public sealed partial class FileSearchPopup : Form
 
     public Task ShowFolderAsync(string folder)
     {
-        ShowSearchCore("", IntPtr.Zero, detectDialog: false, folder);
+        ShowSearchCore("", IntPtr.Zero, detectDialog: false, folder, selectAll: true);
         return SearchAsync();
     }
 
-    public void ShowSearch(string query = "", IntPtr sourceWindow = default, bool detectDialog = true)
-        => ShowSearchCore(query, sourceWindow, detectDialog, initialFolder: null);
+    public void ShowSearch(string query = "", IntPtr sourceWindow = default, bool detectDialog = true, bool selectAll = true)
+        => ShowSearchCore(query, sourceWindow, detectDialog, initialFolder: null, selectAll: selectAll);
 
-    private void ShowSearchCore(string query, IntPtr sourceWindow, bool detectDialog, string? initialFolder)
+    private void ShowSearchCore(string query, IntPtr sourceWindow, bool detectDialog, string? initialFolder, bool selectAll)
     {
         SearchUsage.Refresh();
         if (sourceWindow == IntPtr.Zero) sourceWindow = FileDialogNavigator.CaptureForegroundWindow();
@@ -644,11 +858,12 @@ public sealed partial class FileSearchPopup : Form
         Show();
         WindowActivator.TryForceForeground(Handle);
         _query.Focus();
-        _query.SelectAll();
+        if (selectAll) _query.SelectAll();
+        else _query.SelectionStart = _query.TextLength;
         if (initialFolder == null) _status.Text = string.IsNullOrWhiteSpace(query) ? "输入关键词开始搜索" : "正在搜索…";
         if (initialFolder == null && !string.IsNullOrWhiteSpace(query)) _ = SearchAsync();
         if (_detectingDialog) _ = DetectDialogAsync(sourceWindow, session, _dialogProbe.Token);
-        else UpdatePreviewLayout();
+        else UpdatePreviewToggle();
     }
 
     private void PositionSearchWindow()
@@ -657,7 +872,8 @@ public sealed partial class FileSearchPopup : Form
         MinimumSize = new Size(Math.Min(S(720), area.Width), Math.Min(S(420), area.Height));
         MaximizedBounds = area;
         Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
-        Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + Math.Max(0, (area.Height - Height) / 3));
+        var spare = area.Width - Width;
+        Location = new Point(area.Left + Math.Max(0, spare / 2), area.Top + Math.Max(0, (area.Height - Height) / 3));
     }
 
     private bool UseDialog => _dialogTarget != null && _dialogMode.Checked;
@@ -692,7 +908,7 @@ public sealed partial class FileSearchPopup : Form
             if (!IsDisposed && session == _showSession)
             {
                 _detectingDialog = false;
-                UpdatePreviewLayout();
+                UpdatePreviewToggle();
             }
         }
     }
@@ -810,8 +1026,9 @@ public sealed partial class FileSearchPopup : Form
         _searchCts?.Cancel();
         _revision++;
         _shellIcons?.NewPage();
-        CancelPreviewDelay();
-        if (_sidePreview != null) _sidePreview.Reset(); else _preview.Clear();
+        CancelPendingPreview();
+        _activePreviewPath = null;
+        if (_previewExpanded) _preview.Clear("选择文件预览");
         _page = null;
         _previous.Enabled = _next.Enabled = false;
         if (clearRows) ClearRows();
@@ -833,7 +1050,6 @@ public sealed partial class FileSearchPopup : Form
         if (_query.Composing)
         {
             _debounce.Stop();
-            CancelPreviewDelay();
             _searchCts?.Cancel();
             _revision++;
             return;
@@ -924,7 +1140,8 @@ public sealed partial class FileSearchPopup : Form
         }
         finally { _results.EndUpdate(); }
         _page = page;
-        if (!UseDialog) _sidePreview?.WarmFor(page);
+        if (CanPreview) WarmPreviewFor(page);
+        UpdatePreviewNavigationState();
         _offset = page.Offset;
         _previous.Enabled = _offset > 0;
         _next.Enabled = (ulong)_offset + (uint)page.Items.Count < page.Total && page.Items.Count > 0;
@@ -1063,15 +1280,15 @@ public sealed partial class FileSearchPopup : Form
         if (_query.Focused && _query.Composing) return base.ProcessCmdKey(ref msg, keyData);
         if (keyData == Keys.Escape)
         {
-            if (_sidePreview?.IsOpen == true) _sidePreview.Close(); else Hide();
+            if (_previewExpanded) CollapsePreview(focusList: true); else Hide();
             return true;
         }
+        if (keyData == (Keys.Alt | Keys.Up) && _previewExpanded) { StepPreview(-1); return true; }
+        if (keyData == (Keys.Alt | Keys.Down) && _previewExpanded) { StepPreview(+1); return true; }
         if (keyData == (Keys.Control | Keys.L)) { _query.Focus(); _query.SelectAll(); return true; }
         if (keyData == (Keys.Alt | Keys.Left) || (keyData == Keys.Back && _results.Focused))
         { _ = GoBackAsync(); return true; }
         if (keyData == (Keys.Alt | Keys.Up)) { _ = GoUpAsync(); return true; }
-        // Let the browser/PDF viewer handle text copy, selection and document navigation.
-        if (_preview.HasPreviewFocus) return base.ProcessCmdKey(ref msg, keyData);
         if (keyData == Keys.Space && _results.Focused && !UseDialog) { ShowStandalonePreview(); return true; }
         if (keyData == Keys.F5)
         {
@@ -1089,12 +1306,13 @@ public sealed partial class FileSearchPopup : Form
         if (disposing && !IsDisposed)
         {
             _returnFromPreview = null;
+            Application.Idle -= WarmPreviewOnIdle;
+            _previewDebounce.Dispose();
             _showSession++; _dialogProbe?.Cancel(); _dialogProbe?.Dispose();
             _revision++; _searchCts?.Cancel(); _searchCts?.Dispose();
             _shellIcons?.Dispose();
             _debounce.Dispose(); _client.Dispose(); _menu.Dispose(); _icons.Dispose(); _toolTip.Dispose();
             _standalonePreview?.Dispose(); _recentMenu?.Dispose(); _recentNameFont?.Dispose();
-            _previewDelay.Dispose();
         }
         base.Dispose(disposing);
     }

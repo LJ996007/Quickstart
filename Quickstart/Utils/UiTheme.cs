@@ -7,6 +7,9 @@ namespace Quickstart.Utils;
 internal static class UiTheme
 {
     public const string FontFamily = "Microsoft YaHei UI";
+    public const int TitleButtonWidth = 29;
+    public const int TitleButtonHeight = 27;
+    public const int TitleButtonGap = 2;
 
     // 主色：选中描边、当前分类指示条、拖放插入线
     public static readonly Color Accent = Color.FromArgb(55, 138, 221);
@@ -32,7 +35,7 @@ internal static class UiTheme
     // 文字
     public static readonly Color TextPrimary = Color.FromArgb(28, 32, 40);
     public static readonly Color TextSecondary = Color.FromArgb(78, 86, 100);
-    public static readonly Color TextMuted = Color.FromArgb(132, 138, 148);
+    public static readonly Color TextMuted = Color.FromArgb(101, 111, 126);
     public static readonly Color TextDisabled = Color.FromArgb(168, 174, 184);
 
     // 无边框图标按钮
@@ -41,6 +44,8 @@ internal static class UiTheme
 
     // 浮层提示（“已复制”）
     public static readonly Color ToastFill = Color.FromArgb(45, 50, 60);
+
+    public static Font CreateWindowTitleFont() => CreateFont(9.5f, FontStyle.Bold);
 
     public static Font CreateFont(float size, FontStyle style = FontStyle.Regular)
         => new(FontFamily, size, style);

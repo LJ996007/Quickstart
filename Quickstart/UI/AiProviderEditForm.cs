@@ -29,7 +29,7 @@ public sealed class AiProviderEditForm : Form
         Padding = UiScaleHelper.ScalePadding(this, new Padding(14));
         ClientSize = new Size(640, 440);
         MinimumSize = SizeFromClientSize(new Size(580, 400));
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyDialog(this);
 
         _nameBox = CreateTextBox(provider.Name);
         _baseUrlBox = CreateTextBox(provider.BaseUrl);
@@ -91,7 +91,7 @@ public sealed class AiProviderEditForm : Form
             Text = "Provider 配置",
             AutoSize = true,
             Font = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold),
-            ForeColor = Color.FromArgb(35, 35, 35),
+            ForeColor = UiTheme.TextPrimary,
             Margin = new Padding(0, 0, 0, UiScaleHelper.Scale(this, 12))
         };
         root.Controls.Add(header, 0, 0);
@@ -382,7 +382,7 @@ public sealed class AiProviderEditForm : Form
         Text = text,
         AutoSize = true,
         Font = new Font("Microsoft YaHei UI", 9f),
-        ForeColor = Color.FromArgb(72, 72, 72),
+        ForeColor = UiTheme.TextSecondary,
         Margin = new Padding(0, 0, 0, UiScaleHelper.Scale(this, 5))
     };
 
@@ -442,7 +442,7 @@ public sealed class AiProviderEditForm : Form
             Padding = new Padding(14);
             ClientSize = new Size(460, 190);
             MinimumSize = SizeFromClientSize(new Size(420, 180));
-            FormStyler.ApplyRounded(this);
+            FormStyler.ApplyDialog(this);
 
             _nameBox = new TextBox
             {
@@ -485,7 +485,7 @@ public sealed class AiProviderEditForm : Form
             {
                 Text = "模型名称",
                 AutoSize = true,
-                ForeColor = Color.FromArgb(72, 72, 72),
+                ForeColor = UiTheme.TextSecondary,
                 Margin = new Padding(0, 0, 0, 5)
             }, 0, 0);
             root.Controls.Add(_nameBox, 0, 1);

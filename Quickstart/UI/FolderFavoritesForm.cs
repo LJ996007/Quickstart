@@ -2,6 +2,7 @@ namespace Quickstart.UI;
 
 using Quickstart.Core;
 using Quickstart.Models;
+using Quickstart.Utils;
 
 public sealed class FolderFavoritesForm : Form
 {
@@ -22,7 +23,10 @@ public sealed class FolderFavoritesForm : Form
             .Select(e => new QuickEntry { Id = e.Id, Name = e.Name, Path = e.Path, Type = e.Type, Group = e.Group,
                 SortOrder = e.SortOrder, AddedAt = e.AddedAt, LastUsedAt = e.LastUsedAt, UseCount = e.UseCount, CustomIconPath = e.CustomIconPath }).ToList();
         Text = "目录收藏设置"; StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Microsoft YaHei UI", 9); AutoScaleMode = AutoScaleMode.Dpi;
+        SuspendLayout();
+        FormStyler.ApplyDialog(this);
+        AutoScaleDimensions = new SizeF(96, 96);
+        Font = UiTheme.CreateFont(9f); AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(840, 570); MinimumSize = new Size(820, 530);
         _source.Items.AddRange(["仅 Quickstart 收藏", "仅 Directory Opus 收藏", "Opus + Quickstart（合并去重）"]);
         _source.SelectedIndex = Math.Clamp((int)config.Config.FolderFavoriteSource, 0, 2);
@@ -31,7 +35,7 @@ public sealed class FolderFavoritesForm : Form
         var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 1, RowCount = 8 };
         for (var i = 0; i < 8; i++) root.RowStyles.Add(new RowStyle(i == 5 ? SizeType.Percent : SizeType.AutoSize, i == 5 ? 100 : 0));
         root.Controls.Add(Row(new Label { Text = "收藏来源", AutoSize = true }, _source), 0, 0);
-        var browse = new Button { Text = "选择文件…", AutoSize = true };
+        var browse = new RoundedButton { Text = "选择文件…" };
         browse.Click += (_, _) => { using var file = new OpenFileDialog { Filter = "Opus 收藏|*.ofv|所有文件|*.*", FileName = _opusFile.Text }; if (file.ShowDialog(this) == DialogResult.OK) _opusFile.Text = file.FileName; };
         root.Controls.Add(Row(new Label { Text = "Opus 收藏文件", AutoSize = true }, _opusFile, browse), 0, 1);
         root.Controls.Add(_track, 0, 2);
@@ -40,16 +44,19 @@ public sealed class FolderFavoritesForm : Form
         _list.Columns.Add("名称", 220); _list.Columns.Add("文件夹", 540);
         root.Controls.Add(_list, 0, 5);
         var edit = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
-        var choose = new Button { Text = "浏览…", AutoSize = true };
+        var choose = new RoundedButton { Text = "浏览…" };
         choose.Click += (_, _) => { using var picker = new FolderBrowserDialog(); if (picker.ShowDialog(this) == DialogResult.OK) { _path.Text = picker.SelectedPath; _name.Text = FolderDirectoryService.FromPath(picker.SelectedPath).Name; } };
         edit.Controls.AddRange([_name, _path, choose]);
         root.Controls.Add(edit, 0, 6);
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
-        var add = new Button { Text = "添加", AutoSize = true };
-        var update = new Button { Text = "更新选中", AutoSize = true };
-        var remove = new Button { Text = "移除选中", AutoSize = true };
-        var save = new Button { Text = "保存", AutoSize = true };
-        var cancel = new Button { Text = "取消", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var add = new RoundedButton { Text = "添加" };
+        var update = new RoundedButton { Text = "更新选中" };
+        var remove = new RoundedButton { Text = "移除选中" };
+        var save = new RoundedButton { Text = "保存" };
+        var cancel = new RoundedButton { Text = "取消", DialogResult = DialogResult.Cancel };
+        foreach (var button in new[] { browse, choose, add, update, cancel }) ButtonStyler.ApplySecondary(button);
+        ButtonStyler.ApplyPrimary(save);
+        ButtonStyler.ApplyDangerSecondary(remove);
         add.Click += (_, _) => EditEntry(false); update.Click += (_, _) => EditEntry(true);
         remove.Click += (_, _) => { if (_list.SelectedItems.Count == 1) { _local.Remove((QuickEntry)_list.SelectedItems[0].Tag!); RefreshList(); } };
         save.Click += (_, _) => Save();
@@ -58,7 +65,15 @@ public sealed class FolderFavoritesForm : Form
         _list.SelectedIndexChanged += (_, _) => { if (_list.SelectedItems.Count == 1) { var item = (QuickEntry)_list.SelectedItems[0].Tag!; _name.Text = item.Name; _path.Text = item.Path; } };
         _opusFile.TextChanged += (_, _) => UpdateInfo();
         _source.SelectedIndexChanged += (_, _) => UpdateInfo();
+        void SizeButtons()
+        {
+            foreach (var button in new[] { browse, choose, add, update, remove, save, cancel })
+                button.Size = UiScaleHelper.GetButtonSize(this, button.Text, button.Font, 78, 30);
+        }
+        Load += (_, _) => SizeButtons();
+        DpiChanged += (_, _) => SizeButtons();
         RefreshList(); UpdateInfo();
+        ResumeLayout(true);
     }
     private static Control Row(Control label, Control input, Control? button = null)
     {

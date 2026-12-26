@@ -1,45 +1,42 @@
 namespace Quickstart.UI;
 
+using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using Quickstart.Core;
 using Quickstart.Utils;
 
+/// <summary>
+/// 左滑动作面板（方案 A · 三区分层无重复）：
+/// - 顶栏：标题 + 统一矢量设置/关闭按钮；
+/// - 上栏：3 个高频系统工具横向大卡片热区（粘贴纯文本 / 截图 OCR / Everything）；
+/// - 下栏：左「AI 提问」（带星标与 AI/网页↗ 微标） / 右「网页查询」（带网站 Favicon 或首字圆标）。
+/// 完整保留「按住右键拖到动作上松手直达」的极速手势交互。
+/// </summary>
 internal sealed class AiActionPickerPopup : Form
 {
-    private const string PromptHeader = "Prompt";
-    private const string ToolHeader = "工具";
-    private const int MaxRecentChips = 3;
+    private const string PromptHeader = "AI 提问";
+    private const string WebHeader = "网页查询";
 
-    // 逻辑像素（96 DPI）。高度只按「条目数 × 行高」估算，避免测量布局状态导致裁切。
-    private const int PreferredWidth = 460;
-    private const int CompactWidth = 400;
-    private const int MaxWidth = 560;
-    private const int MinHeight = 180;
-    private const int MaxHeight = 720;
-    private const int TopBarLogicalHeight = 36;
-    private const int TopBarBottomGap = 8;
+    private const int PreferredWidth = 560;
+    private const int CompactWidth = 360;
+    private const int MaxWidth = 680;
+    private const int MinHeight = 160;
+    private const int MaxHeight = 640;
+    private const int TopBarLogicalHeight = 30;
+    private const int TopBarBottomGap = 6;
+    private const int QuickToolsRowLogicalHeight = 48;
     private const int GroupHeaderLogicalHeight = 26;
-    private const int RowLogicalHeight = 36;
+    private const int RowLogicalHeight = 34;
     private const int SkillRowLogicalHeight = 44;
-    private const int RowGap = 4;
+    private const int RowGap = 2;
     private const int RootPadding = 10;
-    private const int ChipLogicalHeight = 28;
-    private const int RecentLabelLogicalWidth = 36;
-    private const int SettingsButtonLogicalWidth = 28;
-    // 单个最近 chip 最大宽度（逻辑像素）；过长名才省略
-    private const int ChipMaxLogicalWidth = 160;
-    private const int ChipGapLogical = 4;
-    // 圆角裁切 + 双边框 + 列表底内边距，宁可多留一点也不裁最后一项
-    private const int ContentBottomSlack = 20;
+    private const int ContentBottomSlack = 18;
     private const int ChromeLogical = 8;
-    private const int ListBottomPadding = 8;
-    private const int FooterLogicalHeight = 20;
-    private const string GestureHint = "拖到动作上松手执行 · 空白处松手可停留";
-    private const string InteractiveHint = "↑↓←→ 选择 · Enter 执行 · 1-3 最近 · Esc 关闭";
-
-    private static readonly Color PromptDot = UiTheme.Accent;   // #378ADD
-    private static readonly Color ToolDot = Color.FromArgb(99, 153, 34);      // #639922
-    private static readonly Color SkillDot = Color.FromArgb(127, 119, 221);   // #7F77DD
+    private const int ListBottomPadding = 6;
+    private const int FooterLogicalHeight = 24;
+    private const string GestureHint = "拖到动作上松手直达 · 空白处松手停靠";
+    private const string InteractiveHint = "↑↓←→ 选择 · Enter 执行 · 1-3 工具 · Esc 关闭";
 
     private const int GWL_EXSTYLE = -20;
     private const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -47,31 +44,36 @@ internal sealed class AiActionPickerPopup : Form
     private const int WM_NCLBUTTONDOWN = 0x00A1;
     private const int HTCAPTION = 2;
 
+    private static readonly Regex SiteOperatorRegex = new(@"(?:^|[+\s])site(?:%3A|:)([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private readonly ConfigManager _configManager;
+    private readonly FaviconService _faviconService = new();
     private readonly TableLayoutPanel _root;
     private readonly Panel _topBar;
-    private readonly Panel _recentHost;
-    private readonly Label _recentLabel;
-    private readonly FlowLayoutPanel _recentChips;
+    private readonly Panel _quickToolsHost;
+    private readonly TableLayoutPanel _quickToolsGrid;
+    private readonly TableLayoutPanel _content;
+    private readonly Panel _columnDivider;
+    private readonly Panel _promptHeaderPanel;
     private readonly Label _promptHeaderLabel;
-    private readonly Label _toolHeaderLabel;
+    private readonly Panel _webHeaderPanel;
+    private readonly Label _webHeaderLabel;
     private readonly FlowLayoutPanel _promptList;
-    private readonly FlowLayoutPanel _toolList;
+    private readonly FlowLayoutPanel _webList;
     private readonly Label _footerHint;
-    private readonly List<ActionItemControl> _items = [];
-    private readonly List<RecentChipControl> _chips = [];
+    private readonly ToolTip _toolTips = new();
+    private readonly List<ActionControlBase> _allItems = [];
+    private readonly List<QuickToolCardControl> _quickTools = [];
+    private readonly List<ActionItemControl> _promptItems = [];
+    private readonly List<ActionItemControl> _webItems = [];
     private readonly List<Control> _dragHandles = [];
-    private readonly List<AiActionSelection> _allActions = [];
 
-    // 动作列表签名：未变则跳过整表销毁重建，只刷新「最近」chip，减少左滑首帧卡顿。
     private string? _actionsSignature;
-    private string? _recentSignature;
-    private ActionItemControl? _lastHighlightedItem;
-    private RecentChipControl? _lastHighlightedChip;
+    private ActionControlBase? _lastHighlighted;
     private Size _lastPopupSize;
     private int _lastPopupDpi;
 
-    // 手势跟踪阶段：不抢前台；松手未选中后进入交互模式：可拖动、ESC 关闭。
     private bool _gestureMode = true;
     private bool _showWithoutActivation = true;
     private bool _suppressAutoHide;
@@ -79,14 +81,13 @@ internal sealed class AiActionPickerPopup : Form
     internal Form? MiddleClickHost { get; set; }
     private Size? _middleClickViewport;
 
-    /// <summary>null 恢复独立面板；有值时精确铺满该尺寸，操作提示并入中键搜索条。</summary>
     internal void FitMiddleClickPanel(Size? viewport)
     {
         if (_middleClickViewport == viewport) return;
         _middleClickViewport = viewport;
         _lastPopupSize = Size.Empty;
         _footerHint.Visible = viewport == null;
-        _root.RowStyles[2].Height = viewport == null ? UiScaleHelper.Scale(this, FooterLogicalHeight) : 0;
+        _root.RowStyles[3].Height = viewport == null ? UiScaleHelper.Scale(this, FooterLogicalHeight) : 0;
         EnsurePopupSizeForScreen(Screen.FromHandle(Handle));
     }
 
@@ -103,7 +104,6 @@ internal sealed class AiActionPickerPopup : Form
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
         KeyPreview = true;
-        BackColor = UiTheme.Surface;
         Padding = new Padding(1);
         SetStyle(
             ControlStyles.ResizeRedraw
@@ -112,132 +112,158 @@ internal sealed class AiActionPickerPopup : Form
             | ControlStyles.UserPaint,
             true);
         DoubleBuffered = true;
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyPopupFrame(this);
         FormStyler.DisablePopupTransitions(this);
 
         var border = new Panel
         {
             Dock = DockStyle.Fill,
             Padding = new Padding(1),
-            BackColor = UiTheme.Border
+            BackColor = UiTheme.Card
         };
 
         _root = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            BackColor = UiTheme.Surface,
+            BackColor = UiTheme.Card,
             ColumnCount = 1,
-            RowCount = 3,
-            Padding = UiScaleHelper.ScalePadding(this, new Padding(RootPadding)),
-            Margin = new Padding(0)
+            RowCount = 4,
+            Padding = UiScaleHelper.ScalePadding(this, new Padding(RootPadding, RootPadding - 2, RootPadding, RootPadding - 2)),
+            Margin = Padding.Empty
         };
         _root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        // 顶栏行高 = 内容高度 + 底间距，间距放进 Absolute 行高，避免 Margin 挤占下方列表
         _root.RowStyles.Add(new RowStyle(SizeType.Absolute, UiScaleHelper.Scale(this, TopBarLogicalHeight + TopBarBottomGap)));
+        _root.RowStyles.Add(new RowStyle(SizeType.Absolute, UiScaleHelper.Scale(this, QuickToolsRowLogicalHeight)));
         _root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        _root.RowStyles.Add(new RowStyle(SizeType.Absolute, UiScaleHelper.Scale(this, FooterLogicalHeight)));
 
-        // ── 顶栏：最近（文字+chip 同一水平线）+ 设置 ──────────────────
-        // 无「左滑动作」标题；设置钮固定右侧，拖动区域在顶栏空白处。
+        // ── 1. 顶栏：标题 + 设置/关闭矢量按钮 ───────────────────────────
         _topBar = new Panel
         {
             Dock = DockStyle.Fill,
-            Margin = new Padding(0),
-            Padding = new Padding(0, 0, 0, UiScaleHelper.Scale(this, TopBarBottomGap)),
-            Height = UiScaleHelper.Scale(this, TopBarLogicalHeight + TopBarBottomGap)
+            Margin = Padding.Empty,
+            Padding = new Padding(0, 0, 0, UiScaleHelper.Scale(this, TopBarBottomGap))
         };
+        var topDivider = new Panel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 1,
+            BackColor = UiTheme.BorderSubtle
+        };
+        var titleLabel = new Label
+        {
+            Text = "快捷动作",
+            AutoSize = false,
+            Dock = DockStyle.Fill,
+            Font = UiTheme.CreateWindowTitleFont(),
+            ForeColor = UiTheme.TextPrimary,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Margin = Padding.Empty
+        };
+        var closeButton = CreateCloseButton();
+        closeButton.Dock = DockStyle.Right;
+        closeButton.Width = UiScaleHelper.Scale(this, UiTheme.TitleButtonWidth);
+        closeButton.Height = UiScaleHelper.Scale(this, UiTheme.TitleButtonHeight);
 
         var settingsButton = CreateSettingsButton();
         settingsButton.Dock = DockStyle.Right;
-        settingsButton.Width = UiScaleHelper.Scale(this, SettingsButtonLogicalWidth);
-        settingsButton.Height = UiScaleHelper.Scale(this, TopBarLogicalHeight);
+        settingsButton.Width = UiScaleHelper.Scale(this, UiTheme.TitleButtonWidth);
+        settingsButton.Height = UiScaleHelper.Scale(this, UiTheme.TitleButtonHeight);
 
-        _recentHost = new Panel
-        {
-            Dock = DockStyle.Fill,
-            Margin = new Padding(0),
-            Padding = new Padding(0)
-        };
-
-        _recentLabel = new Label
-        {
-            Text = "最近",
-            AutoSize = false,
-            Dock = DockStyle.Left,
-            Width = UiScaleHelper.Scale(this, RecentLabelLogicalWidth),
-            Height = UiScaleHelper.Scale(this, TopBarLogicalHeight),
-            Font = UiTheme.CreateFont(9f),
-            ForeColor = UiTheme.TextMuted,
-            TextAlign = ContentAlignment.MiddleLeft,
-            Margin = new Padding(0),
-            Padding = new Padding(0),
-            Visible = false
-        };
-
-        _recentChips = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill,
-            AutoSize = false,
-            FlowDirection = FlowDirection.LeftToRight,
-            WrapContents = false,
-            Padding = new Padding(0, UiScaleHelper.Scale(this, (TopBarLogicalHeight - ChipLogicalHeight) / 2), 0, 0),
-            Margin = new Padding(0),
-            Height = UiScaleHelper.Scale(this, TopBarLogicalHeight)
-        };
-
-        _recentHost.Controls.Add(_recentChips);
-        _recentHost.Controls.Add(_recentLabel);
-        _topBar.Controls.Add(_recentHost);
+        _topBar.Controls.Add(titleLabel);
         _topBar.Controls.Add(settingsButton);
+        _topBar.Controls.Add(closeButton);
+        _topBar.Controls.Add(topDivider);
         _root.Controls.Add(_topBar, 0, 0);
-        InstallTitleDragHandlers(_topBar, _recentHost, _recentLabel, _recentChips, _root, border, this);
+        InstallTitleDragHandlers(_topBar, titleLabel, _root, border, this);
 
-        // ── 双栏内容区 ────────────────────────────────────────────────
-        var content = new TableLayoutPanel
+        // ── 2. 中栏：高频系统工具横向大卡片 ─────────────────────────────
+        _quickToolsHost = new Panel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 2,
-            RowCount = 2,
-            Margin = new Padding(0),
-            Padding = new Padding(0),
-            BackColor = UiTheme.Surface
+            Margin = Padding.Empty,
+            Padding = new Padding(0, UiScaleHelper.Scale(this, 6), 0, UiScaleHelper.Scale(this, 6))
         };
-        // 左右等分，列间距略留白，视觉更对称
-        content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-        content.RowStyles.Add(new RowStyle(SizeType.Absolute, UiScaleHelper.Scale(this, GroupHeaderLogicalHeight)));
-        content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        _root.Controls.Add(content, 0, 1);
+        var quickDivider = new Panel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 1,
+            BackColor = UiTheme.BorderSubtle
+        };
+        _quickToolsGrid = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            RowCount = 1,
+            ColumnCount = 3,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty,
+            BackColor = UiTheme.Card
+        };
+        _quickToolsGrid.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        _quickToolsHost.Controls.Add(_quickToolsGrid);
+        _quickToolsHost.Controls.Add(quickDivider);
+        _root.Controls.Add(_quickToolsHost, 0, 1);
+        InstallTitleDragHandlers(_quickToolsHost, _quickToolsGrid);
 
-        _promptHeaderLabel = CreateGroupHeader(PromptHeader);
-        _toolHeaderLabel = CreateGroupHeader(ToolHeader);
-        _promptHeaderLabel.Margin = new Padding(0, 0, UiScaleHelper.Scale(this, 6), 0);
-        _toolHeaderLabel.Margin = new Padding(UiScaleHelper.Scale(this, 6), 0, 0, 0);
-        content.Controls.Add(_promptHeaderLabel, 0, 0);
-        content.Controls.Add(_toolHeaderLabel, 1, 0);
-        InstallTitleDragHandlers(_promptHeaderLabel, _toolHeaderLabel, content);
+        // ── 3. 下栏：左 AI 提问 / 右 网页查询 对称双栏 ──────────────────
+        _content = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 3,
+            RowCount = 2,
+            Margin = new Padding(0, UiScaleHelper.Scale(this, 4), 0, 0),
+            Padding = Padding.Empty,
+            BackColor = UiTheme.Card
+        };
+        _content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        _content.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, UiScaleHelper.Scale(this, 15)));
+        _content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+        _content.RowStyles.Add(new RowStyle(SizeType.Absolute, UiScaleHelper.Scale(this, GroupHeaderLogicalHeight)));
+        _content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        _root.Controls.Add(_content, 0, 2);
+
+        _columnDivider = new Panel
+        {
+            Dock = DockStyle.Fill,
+            Margin = Padding.Empty,
+            BackColor = UiTheme.Card
+        };
+        _columnDivider.Paint += (_, e) =>
+        {
+            var x = _columnDivider.Width / 2;
+            using var pen = new Pen(UiTheme.BorderSubtle);
+            e.Graphics.DrawLine(pen, x, UiScaleHelper.Scale(this, 4), x, Math.Max(0, _columnDivider.Height - UiScaleHelper.Scale(this, 6)));
+        };
+        _content.Controls.Add(_columnDivider, 1, 0);
+        _content.SetRowSpan(_columnDivider, 2);
+
+        (_promptHeaderPanel, _promptHeaderLabel) = CreateGroupHeader(PromptHeader, "带入选区");
+        (_webHeaderPanel, _webHeaderLabel) = CreateGroupHeader(WebHeader, "查选区");
+        _content.Controls.Add(_promptHeaderPanel, 0, 0);
+        _content.Controls.Add(_webHeaderPanel, 2, 0);
+        InstallTitleDragHandlers(_promptHeaderPanel, _promptHeaderLabel, _webHeaderPanel, _webHeaderLabel, _content, _columnDivider);
 
         _promptList = CreateListPanel();
-        _toolList = CreateListPanel();
-        _promptList.Margin = new Padding(0, 0, UiScaleHelper.Scale(this, 6), 0);
-        _toolList.Margin = new Padding(UiScaleHelper.Scale(this, 6), 0, 0, 0);
-        content.Controls.Add(_promptList, 0, 1);
-        content.Controls.Add(_toolList, 1, 1);
-        InstallTitleDragHandlers(_promptList, _toolList);
+        _webList = CreateListPanel();
+        _promptList.ClientSizeChanged += (_, _) => SyncListItemWidths(_promptList, _promptItems);
+        _webList.ClientSizeChanged += (_, _) => SyncListItemWidths(_webList, _webItems);
+        _content.Controls.Add(_promptList, 0, 1);
+        _content.Controls.Add(_webList, 2, 1);
+        InstallTitleDragHandlers(_promptList, _webList);
 
-        // ── 底部操作提示：手势中 / 停留后两套文案 ─────────────────────
-        _root.RowStyles.Add(new RowStyle(SizeType.Absolute, UiScaleHelper.Scale(this, FooterLogicalHeight)));
+        // ── 4. 极简底栏提示 ─────────────────────────────────────────────
         _footerHint = new Label
         {
             Text = GestureHint,
             Dock = DockStyle.Fill,
             AutoSize = false,
             AutoEllipsis = true,
-            Font = UiTheme.CreateFont(8.5f),
+            Font = UiTheme.CreateFont(8.25f),
             ForeColor = UiTheme.TextMuted,
-            TextAlign = ContentAlignment.BottomLeft,
-            Margin = new Padding(0)
+            TextAlign = ContentAlignment.MiddleLeft,
+            Margin = Padding.Empty
         };
-        _root.Controls.Add(_footerHint, 0, 2);
+        _root.Controls.Add(_footerHint, 0, 3);
         InstallTitleDragHandlers(_footerHint);
 
         border.Controls.Add(_root);
@@ -248,47 +274,30 @@ internal sealed class AiActionPickerPopup : Form
             if (Visible && _interactiveDocked && !_suppressAutoHide && MiddleClickHost == null)
                 Hide();
         };
-
     }
 
     protected override void OnDpiChanged(DpiChangedEventArgs e)
     {
         UiScaleHelper.InvalidateDeviceDpiCache();
         base.OnDpiChanged(e);
-        // Rebuild fixed-pixel rows only after WinForms finishes scaling children.
         HandleDisplayEnvironmentChanged();
     }
 
-    /// <summary>丢弃按 DPI 计算出的尺寸缓存与已构建条目，让下次布局按新 DPI 重算。</summary>
     private void InvalidateScaledLayout()
     {
-        if (IsDisposed)
-            return;
-
+        if (IsDisposed) return;
         _lastPopupSize = Size.Empty;
         _lastPopupDpi = 0;
-
-        if (!IsHandleCreated)
-            return;
-
+        if (!IsHandleCreated) return;
         _actionsSignature = null;
-        _recentSignature = null;
         RefreshActions();
     }
 
-    /// <summary>
-    /// 分辨率变化 / 显示器热插拔 / DPI 变化后的实时适配（由显示环境监听触发，已回到 UI 线程）。
-    /// </summary>
     public void HandleDisplayEnvironmentChanged()
     {
-        if (IsDisposed || !IsHandleCreated)
-            return;
-
+        if (IsDisposed || !IsHandleCreated) return;
         InvalidateScaledLayout();
-
-        if (!Visible)
-            return;
-
+        if (!Visible) return;
         var screen = Screen.FromHandle(Handle);
         EnsurePopupSizeForScreen(screen);
         UiScaleHelper.MoveIntoWorkingArea(this, screen);
@@ -297,7 +306,7 @@ internal sealed class AiActionPickerPopup : Form
 
     private bool _interactiveDocked => !_gestureMode;
 
-    public bool HasActions => _items.Count > 0 || _chips.Count > 0;
+    public bool HasActions => _allItems.Count > 0;
 
     public void ShowAtGesturePoint(Point screenPt)
     {
@@ -315,14 +324,9 @@ internal sealed class AiActionPickerPopup : Form
         try
         {
             RefreshActions();
-            if (!HasActions)
-                return;
-
+            if (!HasActions) return;
             EnterGestureMode();
-
             var screen = Screen.FromPoint(screenPt);
-            // 先搬到目标显示器：窗口 DPI 由所在显示器决定，跨屏（尤其缩放不同）呼出时
-            // 不先落屏，下面按 DPI 算出的尺寸与行高都会沿用原显示器。
             UiScaleHelper.MoveIntoWorkingArea(this, screen);
             EnsurePopupSizeForScreen(screen);
             if (MiddleClickHost != null) return;
@@ -335,55 +339,38 @@ internal sealed class AiActionPickerPopup : Form
         finally
         {
             ResumeLayout(performLayout: true);
+            SyncListItemWidths(_promptList, _promptItems);
+            SyncListItemWidths(_webList, _webItems);
         }
-
     }
 
-    /// <summary>
-    /// 手势松手且未点中动作项：停靠在屏幕上，允许拖动 / ESC / 点击外部关闭。
-    /// </summary>
     public void EnterInteractiveMode()
     {
-        if (!Visible || IsDisposed)
-            return;
-
+        if (!Visible || IsDisposed) return;
         _gestureMode = false;
         _showWithoutActivation = false;
         ApplyNoActivateStyle(enabled: false);
         UpdateDragCursors();
         _footerHint.Text = InteractiveHint;
-        // 停留后给键盘一个起点：沿用手势最后悬停的条目，否则选中第一项
-        if (_lastHighlightedItem == null)
-            MoveKeyboardHighlight(_items.FirstOrDefault());
+        if (_lastHighlighted == null)
+            MoveKeyboardHighlight(_promptItems.FirstOrDefault() ?? (ActionControlBase?)_quickTools.FirstOrDefault() ?? _webItems.FirstOrDefault());
 
-        // The group's search bar activates once after all three windows are ready.
         if (MiddleClickHost != null) return;
 
-        // 手势阶段一直 NOACTIVATE，松手后必须真正抢到前台，ESC / 拖动 / 点击才可靠。
-        // 先抑制失焦自动隐藏，避免 Activate 过程中的瞬时 Deactivate 把面板关掉。
         _suppressAutoHide = true;
         try
         {
-            if (IsHandleCreated)
-                WindowActivator.TryForceForeground(Handle);
-            else
-            {
-                WindowActivator.ClaimForegroundRights();
-                Activate();
-            }
-
-            if (!Focused)
-                Focus();
+            if (IsHandleCreated) WindowActivator.TryForceForeground(Handle);
+            else { WindowActivator.ClaimForegroundRights(); Activate(); }
+            if (!Focused) Focus();
         }
         finally
         {
-            // 稍后再恢复失焦隐藏，等前台切换稳定。
             BeginInvoke(new Action(() =>
             {
                 _suppressAutoHide = false;
                 if (MiddleClickHost == null && Visible && !ContainsFocus && Form.ActiveForm != this)
                 {
-                    // 仍未拿到焦点时再试一次，避免 ESC 失效。
                     WindowActivator.TryForceForeground(Handle);
                     Focus();
                 }
@@ -398,93 +385,50 @@ internal sealed class AiActionPickerPopup : Form
         get
         {
             var cp = base.CreateParams;
-            // 默认 TOOLWINDOW；手势模式额外 NOACTIVATE（句柄创建后由 ApplyNoActivateStyle 动态切换）。
             cp.ExStyle |= WS_EX_TOOLWINDOW;
-            if (_showWithoutActivation)
-                cp.ExStyle |= WS_EX_NOACTIVATE;
+            if (_showWithoutActivation) cp.ExStyle |= WS_EX_NOACTIVATE;
             return cp;
         }
     }
 
     public void HighlightAtScreenPoint(Point screenPt)
     {
-        if (!_gestureMode)
-            return;
-
-        var activeItem = GetItemAtScreenPoint(screenPt);
-        var activeChip = GetChipAtScreenPoint(screenPt);
-
-        // 只切换前后两项，避免每帧 Invalidate 全部条目
-        if (!ReferenceEquals(_lastHighlightedItem, activeItem))
+        if (!_gestureMode) return;
+        var active = GetControlAtScreenPoint(screenPt);
+        if (!ReferenceEquals(_lastHighlighted, active))
         {
-            _lastHighlightedItem?.SetHighlighted(false);
-            activeItem?.SetHighlighted(true);
-            _lastHighlightedItem = activeItem;
-        }
-
-        if (!ReferenceEquals(_lastHighlightedChip, activeChip))
-        {
-            _lastHighlightedChip?.SetHighlighted(false);
-            activeChip?.SetHighlighted(true);
-            _lastHighlightedChip = activeChip;
+            _lastHighlighted?.SetHighlighted(false);
+            active?.SetHighlighted(true);
+            _lastHighlighted = active;
         }
     }
 
     public AiActionSelection? TryReleaseAtScreenPoint(Point screenPt)
     {
-        if (!Bounds.Contains(screenPt))
-            return null;
-
-        var item = GetItemAtScreenPoint(screenPt);
-        if (item != null)
-        {
-            _configManager.TouchAiAction(item.Selection.RecentKey);
-            Hide();
-            return item.Selection;
-        }
-
-        var chip = GetChipAtScreenPoint(screenPt);
-        if (chip != null)
-        {
-            _configManager.TouchAiAction(chip.Selection.RecentKey);
-            Hide();
-            return chip.Selection;
-        }
-
-        return null;
+        if (!Bounds.Contains(screenPt)) return null;
+        var hit = GetControlAtScreenPoint(screenPt);
+        if (hit == null) return null;
+        _configManager.TouchAiAction(hit.Selection.RecentKey);
+        Hide();
+        return hit.Selection;
     }
 
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (!Visible)
-            EnterGestureMode();
+        if (!Visible) EnterGestureMode();
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData == Keys.Escape)
-        {
-            Hide();
-            return true;
-        }
-
-        if (!_gestureMode && HandleNavigationKey(keyData))
-            return true;
-
+        if (keyData == Keys.Escape) { Hide(); return true; }
+        if (!_gestureMode && HandleNavigationKey(keyData)) return true;
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        if (e.KeyCode == Keys.Escape)
-        {
-            Hide();
-            e.Handled = true;
-            e.SuppressKeyPress = true;
-            return;
-        }
-
+        if (e.KeyCode == Keys.Escape) { Hide(); e.Handled = true; e.SuppressKeyPress = true; return; }
         base.OnKeyDown(e);
     }
 
@@ -500,302 +444,242 @@ internal sealed class AiActionPickerPopup : Form
 
     private void ClearHighlight()
     {
-        _lastHighlightedItem?.SetHighlighted(false);
-        _lastHighlightedChip?.SetHighlighted(false);
-        _lastHighlightedItem = null;
-        _lastHighlightedChip = null;
+        _lastHighlighted?.SetHighlighted(false);
+        _lastHighlighted = null;
     }
 
-    /// <summary>
-    /// 停留模式的键盘操作：↑↓ 在当前栏内移动，←→ 切换 Prompt / 工具栏（保持行号），
-    /// Enter 执行当前项，1-3 直接执行对应的「最近」chip。
-    /// </summary>
     private bool HandleNavigationKey(Keys keyData)
     {
-        var chipIndex = keyData switch
+        var toolShortcut = keyData switch
         {
             Keys.D1 or Keys.NumPad1 => 0,
             Keys.D2 or Keys.NumPad2 => 1,
             Keys.D3 or Keys.NumPad3 => 2,
             _ => -1
         };
-        if (chipIndex >= 0)
+        if (toolShortcut >= 0)
         {
-            if (chipIndex >= _chips.Count)
-                return false;
-            var chip = _chips[chipIndex];
-            RaiseActionSelected(chip.Selection, chip.PointToScreen(new Point(chip.Width / 2, chip.Height / 2)));
+            if (toolShortcut >= _quickTools.Count) return false;
+            var card = _quickTools[toolShortcut];
+            RaiseActionSelected(card.Selection, card.PointToScreen(new Point(card.Width / 2, card.Height / 2)));
             return true;
         }
 
         if (keyData == Keys.Enter)
         {
-            var current = _lastHighlightedItem;
-            if (current == null)
-                return false;
-            RaiseActionSelected(current.Selection, current.PointToScreen(new Point(current.Width / 2, current.Height / 2)));
+            if (_lastHighlighted == null) return false;
+            var target = _lastHighlighted;
+            RaiseActionSelected(target.Selection, target.PointToScreen(new Point(target.Width / 2, target.Height / 2)));
             return true;
         }
 
-        if (keyData is not (Keys.Up or Keys.Down or Keys.Left or Keys.Right))
-            return false;
+        if (keyData is not (Keys.Up or Keys.Down or Keys.Left or Keys.Right)) return false;
 
-        var prompts = _items.Where(i => i.Parent == _promptList).ToList();
-        var tools = _items.Where(i => i.Parent == _toolList).ToList();
-        if (prompts.Count == 0 && tools.Count == 0)
-            return true;
-
-        var column = _lastHighlightedItem?.Parent == _toolList ? tools : prompts;
-        if (column.Count == 0)
-            column = prompts.Count > 0 ? prompts : tools;
-        var index = _lastHighlightedItem == null ? -1 : column.IndexOf(_lastHighlightedItem);
-
-        ActionItemControl? next = keyData switch
+        if (_lastHighlighted is QuickToolCardControl currentTool)
         {
-            Keys.Up => column[Math.Max(0, index - 1)],
-            Keys.Down => column[Math.Min(column.Count - 1, index + 1)],
-            Keys.Left when column == tools && prompts.Count > 0 => prompts[Math.Clamp(index, 0, prompts.Count - 1)],
-            Keys.Right when column == prompts && tools.Count > 0 => tools[Math.Clamp(index, 0, tools.Count - 1)],
-            _ => _lastHighlightedItem ?? column[0]
+            var idx = _quickTools.IndexOf(currentTool);
+            ActionControlBase? next = keyData switch
+            {
+                Keys.Left => _quickTools[Math.Max(0, idx - 1)],
+                Keys.Right => _quickTools[Math.Min(_quickTools.Count - 1, idx + 1)],
+                Keys.Down => (idx >= _quickTools.Count - 1 && _webItems.Count > 0 ? (ActionControlBase?)_webItems[0] : _promptItems.FirstOrDefault() ?? (ActionControlBase?)_webItems.FirstOrDefault()) ?? currentTool,
+                _ => currentTool
+            };
+            MoveKeyboardHighlight(next);
+            return true;
+        }
+
+        var inWeb = _lastHighlighted is ActionItemControl item && _webItems.Contains(item);
+        var column = inWeb ? _webItems : _promptItems;
+        if (column.Count == 0) column = _promptItems.Count > 0 ? _promptItems : _webItems;
+        var rowIndex = _lastHighlighted is ActionItemControl row ? column.IndexOf(row) : -1;
+
+        ActionControlBase? nextItem = keyData switch
+        {
+            Keys.Up when rowIndex <= 0 && _quickTools.Count > 0 => _quickTools[inWeb ? _quickTools.Count - 1 : 0],
+            Keys.Up when column.Count > 0 => column[Math.Max(0, rowIndex - 1)],
+            Keys.Down when column.Count > 0 => column[Math.Min(column.Count - 1, rowIndex + 1)],
+            Keys.Left when inWeb && _promptItems.Count > 0 => _promptItems[Math.Clamp(rowIndex, 0, _promptItems.Count - 1)],
+            Keys.Right when !inWeb && _webItems.Count > 0 => _webItems[Math.Clamp(rowIndex, 0, _webItems.Count - 1)],
+            _ => _lastHighlighted ?? (ActionControlBase?)column.FirstOrDefault() ?? _quickTools.FirstOrDefault()
         };
-        MoveKeyboardHighlight(next);
+        MoveKeyboardHighlight(nextItem);
         return true;
     }
 
-    private void MoveKeyboardHighlight(ActionItemControl? item)
+    private void MoveKeyboardHighlight(ActionControlBase? target)
     {
-        _lastHighlightedChip?.SetHighlighted(false);
-        _lastHighlightedChip = null;
-        if (ReferenceEquals(_lastHighlightedItem, item))
-            return;
-
-        _lastHighlightedItem?.SetHighlighted(false);
-        _lastHighlightedItem = item;
-        if (item == null)
-            return;
-
-        item.SetHighlighted(true);
-        if (item.Parent is ScrollableControl list)
-            list.ScrollControlIntoView(item);
+        if (ReferenceEquals(_lastHighlighted, target)) return;
+        _lastHighlighted?.SetHighlighted(false);
+        _lastHighlighted = target;
+        if (target == null) return;
+        target.SetHighlighted(true);
+        if (target.Parent is ScrollableControl list)
+            list.ScrollControlIntoView(target);
     }
 
     private void ApplyNoActivateStyle(bool enabled)
     {
-        if (!IsHandleCreated)
-            return;
-
+        if (!IsHandleCreated) return;
         var ex = GetWindowLong(Handle, GWL_EXSTYLE);
-        var next = enabled
-            ? ex | WS_EX_NOACTIVATE
-            : ex & ~WS_EX_NOACTIVATE;
-        if (next != ex)
-            SetWindowLong(Handle, GWL_EXSTYLE, next);
+        var next = enabled ? ex | WS_EX_NOACTIVATE : ex & ~WS_EX_NOACTIVATE;
+        if (next != ex) SetWindowLong(Handle, GWL_EXSTYLE, next);
     }
 
     private void RefreshActions()
     {
         var config = _configManager.Config.Ai;
-        var actionsSignature = BuildActionsSignature();
-        var recentSignature = BuildRecentSignature(config.RecentAiActionIds);
-
-        // 动作列表未变：只刷新「最近」chip，避免整表销毁重建
-        if (string.Equals(_actionsSignature, actionsSignature, StringComparison.Ordinal)
-            && _items.Count > 0)
-        {
-            if (!string.Equals(_recentSignature, recentSignature, StringComparison.Ordinal))
-            {
-                RebuildRecentChips(config.RecentAiActionIds);
-                _recentSignature = recentSignature;
-            }
-
+        var signature = BuildActionsSignature();
+        if (string.Equals(_actionsSignature, signature, StringComparison.Ordinal) && _allItems.Count > 0)
             return;
-        }
 
         ClearHighlight();
+        _quickToolsGrid.SuspendLayout();
         _promptList.SuspendLayout();
-        _toolList.SuspendLayout();
-        _recentChips.SuspendLayout();
+        _webList.SuspendLayout();
+        DisposeChildControls(_quickToolsGrid);
         DisposeChildControls(_promptList);
-        DisposeChildControls(_toolList);
-        DisposeChildControls(_recentChips);
-        _items.Clear();
-        _chips.Clear();
-        _allActions.Clear();
+        DisposeChildControls(_webList);
+        _allItems.Clear();
+        _quickTools.Clear();
+        _promptItems.Clear();
+        _webItems.Clear();
         try
         {
+            // 1. 上栏高频系统工具（横向均分）
+            var systemTools = new List<AiActionSelection>
+            {
+                new() { Kind = AiActionKind.PlainTextPaste, Id = "plain-text-paste", Name = "粘贴为纯文本" }
+            };
+            if (_configManager.Config.Ocr?.Enabled != false)
+                systemTools.Add(new() { Kind = AiActionKind.ScreenshotOcr, Id = "screenshot-ocr", Name = "截图 OCR" });
+            systemTools.Add(new() { Kind = AiActionKind.EverythingSearch, Id = "everything-search", Name = "Everything 搜索" });
+
+            _quickToolsGrid.ColumnCount = systemTools.Count;
+            _quickToolsGrid.ColumnStyles.Clear();
+            var pct = 100f / Math.Max(1, systemTools.Count);
+            var gap = UiScaleHelper.Scale(this, 6);
+            for (var i = 0; i < systemTools.Count; i++)
+            {
+                _quickToolsGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, pct));
+                var sel = systemTools[i];
+                var card = new QuickToolCardControl(sel)
+                {
+                    Dock = DockStyle.Fill,
+                    Margin = new Padding(i == 0 ? 0 : gap / 2, 0, i == systemTools.Count - 1 ? 0 : gap / 2, 0)
+                };
+                WireActionControl(card);
+                _quickTools.Add(card);
+                _allItems.Add(card);
+                _quickToolsGrid.Controls.Add(card, i, 0);
+            }
+
+            // 2. 左栏 AI 提问
             foreach (var prompt in config.PromptPresets)
             {
-                var selection = new AiActionSelection
+                var sel = new AiActionSelection
                 {
                     Kind = AiActionKind.Prompt,
                     Id = prompt.Id,
-                    Name = prompt.Name
+                    Name = prompt.Name,
+                    IsWebPrompt = prompt.Target == AiPromptTarget.Web
                 };
-                _allActions.Add(selection);
-                AddActionItem(_promptList, selection);
+                var item = CreateActionRow(_promptList, sel);
+                _promptItems.Add(item);
             }
 
-            var plainPaste = new AiActionSelection
-            {
-                Kind = AiActionKind.PlainTextPaste,
-                Id = "plain-text-paste",
-                Name = "粘贴为纯文本"
-            };
-            _allActions.Add(plainPaste);
-            AddActionItem(_toolList, plainPaste);
-
-            // 截图 OCR：默认显示；仅当 Ocr.Enabled=false 时隐藏
-            if (_configManager.Config.Ocr?.Enabled != false)
-            {
-                var screenshotOcr = new AiActionSelection
-                {
-                    Kind = AiActionKind.ScreenshotOcr,
-                    Id = "screenshot-ocr",
-                    Name = "截图 OCR"
-                };
-                _allActions.Add(screenshotOcr);
-                AddActionItem(_toolList, screenshotOcr);
-            }
-
-            var everything = new AiActionSelection
-            {
-                Kind = AiActionKind.EverythingSearch,
-                Id = "everything-search",
-                Name = "Everything 搜索"
-            };
-            _allActions.Add(everything);
-            AddActionItem(_toolList, everything);
-
-            foreach (var tool in _configManager.Config.WebSearchTools.Where(tool => tool.Enabled))
+            // 3. 右栏 网页查询（带 Favicon）
+            foreach (var tool in _configManager.Config.WebSearchTools.Where(t => t.Enabled))
             {
                 if (string.IsNullOrWhiteSpace(tool.Name) || string.IsNullOrWhiteSpace(tool.UrlTemplate))
                     continue;
-
-                var selection = new AiActionSelection
+                var sel = new AiActionSelection
                 {
                     Kind = AiActionKind.WebSearch,
                     Id = tool.Id,
                     Name = tool.Name,
                     UrlTemplate = tool.UrlTemplate
                 };
-                _allActions.Add(selection);
-                AddActionItem(_toolList, selection);
+                var item = CreateActionRow(_webList, sel);
+                _webItems.Add(item);
+                LoadWebFavicon(item, tool.UrlTemplate);
             }
 
-            // Skill 暂不在左滑面板列出（与历史行为一致；后续可按需并入工具栏）
+            _promptHeaderLabel.Text = _promptItems.Count > 0 ? $"{PromptHeader} · {_promptItems.Count}" : PromptHeader;
+            _webHeaderLabel.Text = _webItems.Count > 0 ? $"{WebHeader} · {_webItems.Count}" : WebHeader;
 
-            var promptCount = _promptList.Controls.OfType<ActionItemControl>().Count();
-            var toolCount = _toolList.Controls.OfType<ActionItemControl>().Count();
-            _promptHeaderLabel.Text = promptCount > 0 ? $"{PromptHeader} · {promptCount}" : PromptHeader;
-            _toolHeaderLabel.Text = toolCount > 0 ? $"{ToolHeader} · {toolCount}" : ToolHeader;
+            var showPrompt = _promptItems.Count > 0;
+            var showWeb = _webItems.Count > 0;
+            _promptHeaderPanel.Visible = _promptList.Visible = showPrompt;
+            _webHeaderPanel.Visible = _webList.Visible = showWeb;
+            _columnDivider.Visible = showPrompt && showWeb;
+            _content.Visible = showPrompt || showWeb;
+            _content.ColumnStyles[0].SizeType = showPrompt ? SizeType.Percent : SizeType.Absolute;
+            _content.ColumnStyles[0].Width = showPrompt ? 50 : 0;
+            _content.ColumnStyles[1].SizeType = SizeType.Absolute;
+            _content.ColumnStyles[1].Width = (showPrompt && showWeb) ? UiScaleHelper.Scale(this, 15) : 0;
+            _content.ColumnStyles[2].SizeType = showWeb ? SizeType.Percent : SizeType.Absolute;
+            _content.ColumnStyles[2].Width = showWeb ? 50 : 0;
 
-            if (promptCount == 0)
-                _promptList.Controls.Add(CreateEmptyLabel("暂无 Prompt"));
-
-            RebuildRecentChips(config.RecentAiActionIds);
-            _actionsSignature = actionsSignature;
-            _recentSignature = recentSignature;
-            // 动作集变了，强制下次重算尺寸
+            _actionsSignature = signature;
             _lastPopupSize = Size.Empty;
             _lastPopupDpi = 0;
         }
         finally
         {
+            _quickToolsGrid.ResumeLayout(performLayout: true);
             _promptList.ResumeLayout(performLayout: true);
-            _toolList.ResumeLayout(performLayout: true);
-            _recentChips.ResumeLayout(performLayout: true);
+            _webList.ResumeLayout(performLayout: true);
         }
+    }
+
+    private void LoadWebFavicon(ActionItemControl item, string urlTemplate)
+    {
+        var iconUrl = ResolveFaviconUrl(urlTemplate);
+        if (string.IsNullOrEmpty(iconUrl)) return;
+        var cached = _faviconService.TryGetMemoryCached(iconUrl);
+        if (cached != null) { item.SetFavicon(cached); return; }
+        if (_faviconService.IsKnownMiss(iconUrl)) return;
+        _ = LoadWebFaviconAsync(item, iconUrl);
+    }
+
+    private async Task LoadWebFaviconAsync(ActionItemControl item, string iconUrl)
+    {
+        try
+        {
+            var img = await _faviconService.GetFaviconAsync(iconUrl);
+            if (img == null || IsDisposed || item.IsDisposed) return;
+            if (InvokeRequired) BeginInvoke(() => { if (!item.IsDisposed) item.SetFavicon(img); });
+            else item.SetFavicon(img);
+        }
+        catch { /* 抓取失败自动保留清爽的首字圆标 */ }
+    }
+
+    private static string ResolveFaviconUrl(string urlTemplate)
+    {
+        // 如果模板是类似 google.com/search?q=site:ccgp.gov.cn+{query}，优先取 site: 指定的真实目标站图标。
+        var match = SiteOperatorRegex.Match(urlTemplate);
+        if (match.Success)
+            return "https://" + match.Groups[1].Value;
+        var clean = urlTemplate.Replace("{query}", "test", StringComparison.OrdinalIgnoreCase);
+        return Uri.TryCreate(clean, UriKind.Absolute, out var uri) ? $"{uri.Scheme}://{uri.Host}/" : "";
     }
 
     private string BuildActionsSignature()
     {
         var cfg = _configManager.Config;
         var ocr = cfg.Ocr?.Enabled != false ? "1" : "0";
-        var sb = new System.Text.StringBuilder(128);
+        var sb = new System.Text.StringBuilder(160);
         sb.Append("ocr=").Append(ocr).Append('|');
         foreach (var p in cfg.Ai.PromptPresets)
-            sb.Append("P:").Append(p.Id).Append(':').Append(p.Name).Append(';');
+            sb.Append("P:").Append(p.Id).Append(':').Append(p.Name).Append(':').Append((int)p.Target).Append(';');
         sb.Append("T:plain;T:ocr;T:everything;");
         foreach (var tool in cfg.WebSearchTools.Where(t => t.Enabled))
             sb.Append("W:").Append(tool.Id).Append(':').Append(tool.Name).Append(':').Append(tool.UrlTemplate).Append(';');
         return sb.ToString();
     }
 
-    private static string BuildRecentSignature(List<string>? recentKeys)
-    {
-        if (recentKeys == null || recentKeys.Count == 0)
-            return string.Empty;
-
-        // 只看前 MaxRecentChips 个有效 key 的顺序
-        var n = Math.Min(MaxRecentChips + 2, recentKeys.Count); // 多取一点，兼容失效 key
-        return string.Join('\u001f', recentKeys.Take(n));
-    }
-
-    private void RebuildRecentChips(List<string>? recentKeys)
-    {
-        _lastHighlightedChip?.SetHighlighted(false);
-        _lastHighlightedChip = null;
-        _chips.Clear();
-        DisposeChildControls(_recentChips);
-
-        if (recentKeys == null || recentKeys.Count == 0 || _allActions.Count == 0)
-        {
-            _recentLabel.Visible = false;
-            _recentChips.Visible = false;
-            // chip 变化可能影响顶栏宽度，下次强制重算尺寸
-            _lastPopupSize = Size.Empty;
-            return;
-        }
-
-        var byKey = _allActions
-            .GroupBy(a => a.RecentKey, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-
-        var added = 0;
-        foreach (var key in recentKeys)
-        {
-            if (added >= MaxRecentChips)
-                break;
-            if (!byKey.TryGetValue(key, out var selection))
-                continue;
-
-            AddRecentChip(selection);
-            added++;
-        }
-
-        var hasRecent = _chips.Count > 0;
-        _recentLabel.Visible = hasRecent;
-        _recentChips.Visible = hasRecent;
-        _lastPopupSize = Size.Empty;
-    }
-
-    private void AddRecentChip(AiActionSelection selection)
-    {
-        var chip = new RecentChipControl(selection)
-        {
-            Height = UiScaleHelper.Scale(this, ChipLogicalHeight),
-            Margin = new Padding(0, 0, UiScaleHelper.Scale(this, 4), 0)
-        };
-        chip.MouseClick += (_, e) =>
-        {
-            if (e.Button != MouseButtons.Left)
-                return;
-
-            var screenPoint = chip.PointToScreen(e.Location);
-            RaiseActionSelected(selection, screenPoint);
-        };
-        _chips.Add(chip);
-        _recentChips.Controls.Add(chip);
-    }
-
-    private static void DisposeChildControls(Control parent)
-    {
-        foreach (Control child in parent.Controls.Cast<Control>().ToArray())
-            child.Dispose();
-        parent.Controls.Clear();
-    }
-
-    private void AddActionItem(FlowLayoutPanel host, AiActionSelection selection)
+    private ActionItemControl CreateActionRow(FlowLayoutPanel host, AiActionSelection selection)
     {
         var rowH = selection.IsSkill ? SkillRowLogicalHeight : RowLogicalHeight;
         var item = new ActionItemControl(selection)
@@ -804,22 +688,23 @@ internal sealed class AiActionPickerPopup : Form
             Height = UiScaleHelper.Scale(this, rowH),
             Margin = new Padding(0, 0, 0, UiScaleHelper.Scale(this, RowGap))
         };
-        item.MouseClick += (_, e) =>
-        {
-            if (e.Button != MouseButtons.Left)
-                return;
-
-            var screenPoint = item.PointToScreen(e.Location);
-            RaiseActionSelected(selection, screenPoint);
-        };
-        // 停留模式下鼠标悬停与键盘共用同一个高亮，避免两处同时亮
-        item.MouseEnter += (_, _) =>
-        {
-            if (!_gestureMode)
-                MoveKeyboardHighlight(item);
-        };
-        _items.Add(item);
+        WireActionControl(item);
+        _allItems.Add(item);
         host.Controls.Add(item);
+        return item;
+    }
+
+    private void WireActionControl(ActionControlBase control)
+    {
+        control.MouseClick += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            RaiseActionSelected(control.Selection, control.PointToScreen(e.Location));
+        };
+        control.MouseEnter += (_, _) =>
+        {
+            if (!_gestureMode) MoveKeyboardHighlight(control);
+        };
     }
 
     private void RaiseActionSelected(AiActionSelection selection, Point screenPoint)
@@ -829,50 +714,32 @@ internal sealed class AiActionPickerPopup : Form
         ActionSelected?.Invoke(selection, screenPoint);
     }
 
-    private ActionItemControl? GetItemAtScreenPoint(Point screenPt)
+    private ActionControlBase? GetControlAtScreenPoint(Point screenPt)
     {
-        // 先用列表客户区快速剔除，再遍历（条目少时也比每次全量 RectangleToScreen 更稳）
-        if (_items.Count == 0)
-            return null;
+        if (_allItems.Count == 0) return null;
 
-        if (_promptList.IsHandleCreated
+        if (_quickToolsGrid.IsHandleCreated
+            && _quickToolsGrid.RectangleToScreen(_quickToolsGrid.ClientRectangle).Contains(screenPt))
+        {
+            foreach (var card in _quickTools)
+                if (card.Visible && card.RectangleToScreen(card.ClientRectangle).Contains(screenPt))
+                    return card;
+        }
+
+        if (_promptList.Visible && _promptList.IsHandleCreated
             && _promptList.RectangleToScreen(_promptList.ClientRectangle).Contains(screenPt))
         {
-            foreach (var item in _items)
-            {
-                if (item.Parent != _promptList)
-                    continue;
+            foreach (var item in _promptItems)
                 if (item.RectangleToScreen(item.ClientRectangle).Contains(screenPt))
                     return item;
-            }
         }
 
-        if (_toolList.IsHandleCreated
-            && _toolList.RectangleToScreen(_toolList.ClientRectangle).Contains(screenPt))
+        if (_webList.Visible && _webList.IsHandleCreated
+            && _webList.RectangleToScreen(_webList.ClientRectangle).Contains(screenPt))
         {
-            foreach (var item in _items)
-            {
-                if (item.Parent != _toolList)
-                    continue;
+            foreach (var item in _webItems)
                 if (item.RectangleToScreen(item.ClientRectangle).Contains(screenPt))
                     return item;
-            }
-        }
-
-        return null;
-    }
-
-    private RecentChipControl? GetChipAtScreenPoint(Point screenPt)
-    {
-        if (_chips.Count == 0 || !_recentChips.IsHandleCreated)
-            return null;
-        if (!_recentChips.RectangleToScreen(_recentChips.ClientRectangle).Contains(screenPt))
-            return null;
-
-        foreach (var chip in _chips)
-        {
-            if (chip.RectangleToScreen(chip.ClientRectangle).Contains(screenPt))
-                return chip;
         }
 
         return null;
@@ -883,156 +750,98 @@ internal sealed class AiActionPickerPopup : Form
         var dpi = UiScaleHelper.GetDpi(this);
         int S(int logical) => UiScaleHelper.Scale(logical, dpi);
 
-        var promptItems = _items.Where(i => i.Parent == _promptList).ToList();
-        var toolItems = _items.Where(i => i.Parent == _toolList).ToList();
-        var hasBothColumns = promptItems.Count > 0 && toolItems.Count > 0;
-
-        var logicalW = Math.Min(MaxWidth, hasBothColumns ? PreferredWidth : CompactWidth);
+        var hasBothColumns = _promptItems.Count > 0 && _webItems.Count > 0;
+        var neededColPx = EstimateNeededColumnWidthPx(dpi);
+        var autoContentW = hasBothColumns
+            ? neededColPx * 2 + S(RootPadding * 2 + 15 + ChromeLogical + 8)
+            : neededColPx + S(RootPadding * 2 + ChromeLogical + 8);
+        var baseLogicalW = hasBothColumns ? PreferredWidth : Math.Max(CompactWidth, _quickTools.Count * 145 + RootPadding * 2);
         var margin = S(8);
         var maxFormW = Math.Max(1, screen.WorkingArea.Width - margin * 2);
         var maxFormH = Math.Max(1, screen.WorkingArea.Height - margin * 2);
 
-        // 列表内容高度：优先用控件已设高度；若尚未布局则按逻辑行高回退
-        var listContentPx = Math.Max(
-            MeasureListContentHeight(promptItems, _promptList),
-            MeasureListContentHeight(toolItems, _toolList));
-        if (listContentPx <= 0)
+        var hasContent = _promptItems.Count > 0 || _webItems.Count > 0;
+        var listContentPx = hasContent
+            ? Math.Max(MeasureListContentHeight(_promptItems, _promptList), MeasureListContentHeight(_webItems, _webList))
+            : 0;
+        if (hasContent && listContentPx <= 0)
         {
-            var rows = Math.Max(1, Math.Max(promptItems.Count, toolItems.Count));
+            var rows = Math.Max(1, Math.Max(_promptItems.Count, _webItems.Count));
             listContentPx = rows * S(RowLogicalHeight) + Math.Max(0, rows - 1) * S(RowGap) + S(ListBottomPadding);
         }
 
-        // 窗体总高 = 顶栏 + 分组标题 + 列表 + 底部提示 + 内边距 + 边框余量
         var neededHeight =
             S(TopBarLogicalHeight + TopBarBottomGap)
-            + S(GroupHeaderLogicalHeight)
-            + listContentPx
-            + S(FooterLogicalHeight)
+            + S(QuickToolsRowLogicalHeight)
+            + (hasContent ? S(GroupHeaderLogicalHeight) + listContentPx + S(4) : 0)
+            + (_footerHint.Visible ? S(FooterLogicalHeight) : 0)
             + S(RootPadding) * 2
             + S(ContentBottomSlack)
             + S(ChromeLogical);
 
-        // 最近 chip：先按文字真实宽度测量
-        var chipNaturalWidths = MeasureRecentChipNaturalWidths(S(ChipMaxLogicalWidth));
-        var recentNeededW = EstimateRecentBarWidth(chipNaturalWidths, dpi);
-
-        var finalW = Math.Min(Math.Max(S(logicalW), recentNeededW), maxFormW);
+        var finalW = Math.Min(Math.Min(Math.Max(S(baseLogicalW), autoContentW), S(MaxWidth)), maxFormW);
         var finalH = Math.Clamp(neededHeight, Math.Min(S(MinHeight), maxFormH), Math.Min(S(MaxHeight), maxFormH));
         if (_middleClickViewport is { } viewport)
             (finalW, finalH) = (viewport.Width, viewport.Height);
         var finalSize = new Size(finalW, finalH);
 
-        // 尺寸与 DPI 未变且动作列表未重建时，跳过重布局
-        var sizeUnchanged = finalSize == _lastPopupSize && dpi == _lastPopupDpi && Size == finalSize;
-        if (!sizeUnchanged)
+        if (finalSize == _lastPopupSize && dpi == _lastPopupDpi && Size == finalSize)
         {
-            Size = finalSize;
-            PerformLayout();
-            _root.PerformLayout();
-            _promptList.PerformLayout();
-            _toolList.PerformLayout();
-            _recentChips.PerformLayout();
-
-            var colGap = S(2);
-            foreach (var item in _items)
-            {
-                var hostWidth = item.Parent?.ClientSize.Width ?? 0;
-                item.Width = hostWidth > colGap
-                    ? Math.Max(S(140), hostWidth - colGap)
-                    : Math.Max(S(140), (finalW / 2) - S(RootPadding) - S(12));
-            }
-
-            ApplyListScrollMetrics(_promptList, promptItems);
-            ApplyListScrollMetrics(_toolList, toolItems);
-            _lastPopupSize = finalSize;
-            _lastPopupDpi = dpi;
+            SyncListItemWidths(_promptList, _promptItems);
+            SyncListItemWidths(_webList, _webItems);
+            return;
         }
 
-        // chip 宽度每次都应用（最近列表可能单独变了）
-        ApplyRecentChipWidths(chipNaturalWidths, dpi);
+        Size = finalSize;
+        PerformLayout();
+        _root.PerformLayout();
+        _quickToolsGrid.PerformLayout();
+        _promptList.PerformLayout();
+        _webList.PerformLayout();
+
+        SyncListItemWidths(_promptList, _promptItems);
+        SyncListItemWidths(_webList, _webItems);
+
+        ApplyListScrollMetrics(_promptList, _promptItems);
+        ApplyListScrollMetrics(_webList, _webItems);
+        _lastPopupSize = finalSize;
+        _lastPopupDpi = dpi;
     }
 
-    /// <summary>测量每个最近 chip 的自然宽度（完整文字），不依赖布局后的 ClientSize。</summary>
-    private int[] MeasureRecentChipNaturalWidths(int chipMaxPx)
+    private int EstimateNeededColumnWidthPx(int dpi)
     {
-        if (_chips.Count == 0)
-            return [];
-
+        int S(int logical) => UiScaleHelper.Scale(logical, dpi);
+        var maxNeeded = S(220);
         using var g = CreateGraphics();
-        var widths = new int[_chips.Count];
-        for (var i = 0; i < _chips.Count; i++)
-            widths[i] = _chips[i].MeasureNaturalWidth(g, chipMaxPx);
-        return widths;
+        foreach (var item in _promptItems.Concat(_webItems))
+        {
+            var textW = TextRenderer.MeasureText(g, item.Selection.Name, item.Font,
+                new Size(int.MaxValue, S(RowLogicalHeight)),
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width;
+            var badgeExtra = item.Selection.IsPrompt ? S(52) : S(8);
+            var rowW = S(10 + 16 + 8) + textW + badgeExtra + S(12);
+            if (rowW > maxNeeded) maxNeeded = rowW;
+        }
+        return maxNeeded;
     }
 
-    /// <summary>估算顶栏「最近 + chips + 设置」需要的窗体宽度。</summary>
-    private int EstimateRecentBarWidth(int[] chipWidths, int dpi)
+    private void SyncListItemWidths(FlowLayoutPanel host, List<ActionItemControl> items)
     {
-        if (chipWidths.Length == 0)
-            return 0;
-
+        if (items.Count == 0 || IsDisposed) return;
+        var dpi = UiScaleHelper.GetDpi(this);
         int S(int logical) => UiScaleHelper.Scale(logical, dpi);
-        var chipsTotal = 0;
-        foreach (var w in chipWidths)
-            chipsTotal += w + S(ChipGapLogical);
-
-        return S(RootPadding) * 2
-               + S(ChromeLogical)
-               + S(RecentLabelLogicalWidth)
-               + chipsTotal
-               + S(SettingsButtonLogicalWidth)
-               + S(12); // 设置钮与 chip 之间的呼吸空间
-    }
-
-    /// <summary>
-    /// 给 chip 赋最终宽度：能完整显示就完整显示；
-    /// 仅当顶栏可用宽度不足时，按比例压缩（仍优先保证可读，不再均分到 72px）。
-    /// </summary>
-    private void ApplyRecentChipWidths(int[] naturalWidths, int dpi)
-    {
-        if (_chips.Count == 0 || naturalWidths.Length != _chips.Count)
-            return;
-
-        int S(int logical) => UiScaleHelper.Scale(logical, dpi);
-        var available = _recentChips.ClientSize.Width;
-        if (available <= 0)
+        var hostWidth = host.ClientSize.Width;
+        if (hostWidth <= 0)
         {
-            // 布局尚未给出宽度时，用窗体宽回退估算
-            available = Math.Max(
-                S(120),
-                Width
-                - S(RootPadding) * 2
-                - S(ChromeLogical)
-                - S(RecentLabelLogicalWidth)
-                - S(SettingsButtonLogicalWidth)
-                - S(12));
+            var hasBoth = _promptItems.Count > 0 && _webItems.Count > 0;
+            var innerW = Math.Max(S(160), ClientSize.Width - S(RootPadding * 2 + 4));
+            hostWidth = hasBoth ? Math.Max(S(140), (innerW - S(15)) / 2) : innerW;
         }
-
-        var totalNatural = 0;
-        foreach (var w in naturalWidths)
-            totalNatural += w + S(ChipGapLogical);
-
-        if (totalNatural <= available)
+        var targetWidth = Math.Max(S(140), hostWidth - S(2));
+        foreach (var item in items)
         {
-            for (var i = 0; i < _chips.Count; i++)
-                _chips[i].Width = naturalWidths[i];
-            return;
-        }
-
-        // 不够放：按比例缩小，但单 chip 不低于能显示约 4 个汉字的宽度
-        var minChip = S(64);
-        var scale = (double)available / totalNatural;
-        var used = 0;
-        for (var i = 0; i < _chips.Count; i++)
-        {
-            var target = (int)Math.Round(naturalWidths[i] * scale, MidpointRounding.AwayFromZero);
-            if (i == _chips.Count - 1)
-                target = Math.Max(minChip, available - used - S(ChipGapLogical));
-            else
-                target = Math.Clamp(target, minChip, naturalWidths[i]);
-
-            _chips[i].Width = target;
-            used += target + S(ChipGapLogical);
+            if (item.Width != targetWidth)
+                item.Width = targetWidth;
         }
     }
 
@@ -1040,26 +849,14 @@ internal sealed class AiActionPickerPopup : Form
     {
         var dpi = UiScaleHelper.GetDpi(this);
         int S(int logical) => UiScaleHelper.Scale(logical, dpi);
-
-        if (items.Count == 0)
-        {
-            // 空态占位
-            return list.Controls.Count > 0
-                ? list.Controls.Cast<Control>().Sum(c => c.Height + c.Margin.Vertical) + list.Padding.Vertical
-                : 0;
-        }
-
+        if (items.Count == 0) return 0;
         var total = 0;
         foreach (var item in items)
         {
-            var h = item.Height > 0
-                ? item.Height
-                : S(item.Selection.IsSkill ? SkillRowLogicalHeight : RowLogicalHeight);
+            var h = item.Height > 0 ? item.Height : S(item.Selection.IsSkill ? SkillRowLogicalHeight : RowLogicalHeight);
             var m = item.Margin.Vertical > 0 ? item.Margin.Vertical : S(RowGap);
             total += h + m;
         }
-
-        // 最后一项 Margin 是间距；额外底 padding 防止贴边被圆角裁切
         total += Math.Max(list.Padding.Bottom, S(ListBottomPadding));
         return total;
     }
@@ -1070,93 +867,55 @@ internal sealed class AiActionPickerPopup : Form
         var bottomPad = UiScaleHelper.Scale(this, ListBottomPadding);
         list.Padding = new Padding(0, 0, 0, bottomPad);
         list.AutoScroll = true;
-        // 明确最小滚动区域，避免 Dock=Fill 时 FlowLayoutPanel 算不出可滚高度
         list.AutoScrollMinSize = new Size(0, Math.Max(0, contentH));
         list.HorizontalScroll.Enabled = false;
         list.HorizontalScroll.Visible = false;
-    }
-
-    protected override void OnPaintBackground(PaintEventArgs e)
-    {
-        base.OnPaintBackground(e);
-        using var pen = new Pen(UiTheme.Border);
-        e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
     }
 
     private void InstallTitleDragHandlers(params Control[] controls)
     {
         foreach (var control in controls)
         {
-            if (control is Button)
-                continue;
-
+            if (control is Button) continue;
             _dragHandles.Add(control);
             control.MouseDown += OnDragHandleMouseDown;
         }
-
         UpdateDragCursors();
     }
 
     private void UpdateDragCursors()
     {
-        // 标题区给拖动手势；列表空白区保持默认箭头，避免和动作项手型冲突。
         foreach (var handle in _dragHandles)
         {
-            if (handle is Button)
-                continue;
-            if (ReferenceEquals(handle, _promptList)
-                || ReferenceEquals(handle, _toolList)
-                || ReferenceEquals(handle, _recentChips))
+            if (handle is Button) continue;
+            if (ReferenceEquals(handle, _promptList) || ReferenceEquals(handle, _webList) || ReferenceEquals(handle, _quickToolsGrid))
             {
                 handle.Cursor = Cursors.Default;
                 continue;
             }
-
             handle.Cursor = _interactiveDocked ? Cursors.SizeAll : Cursors.Default;
         }
     }
 
     private void OnDragHandleMouseDown(object? sender, MouseEventArgs e)
     {
-        if (e.Button != MouseButtons.Left || !_interactiveDocked)
-            return;
-
+        if (e.Button != MouseButtons.Left || !_interactiveDocked) return;
         if (sender is Control control)
         {
-            // 点在动作项 / chip / 按钮上时不启动拖动。
             var screenPt = control.PointToScreen(e.Location);
-            if (GetItemAtScreenPoint(screenPt) != null)
-                return;
-            if (GetChipAtScreenPoint(screenPt) != null)
-                return;
-            if (IsPointOverButton(screenPt))
+            if (GetControlAtScreenPoint(screenPt) != null || IsPointOverButton(screenPt))
                 return;
         }
-
-        // 系统拖动期间可能短暂失焦，抑制自动隐藏。
         _suppressAutoHide = true;
-        try
-        {
-            BeginSystemMove();
-        }
-        finally
-        {
-            BeginInvoke(new Action(() => _suppressAutoHide = false));
-        }
+        try { BeginSystemMove(); }
+        finally { BeginInvoke(new Action(() => _suppressAutoHide = false)); }
     }
 
     private bool IsPointOverButton(Point screenPt)
     {
         foreach (Control child in GetAllControls(this))
-        {
-            if (child is Button button
-                && button.Visible
-                && button.RectangleToScreen(button.ClientRectangle).Contains(screenPt))
-            {
+            if (child is Button button && button.Visible && button.RectangleToScreen(button.ClientRectangle).Contains(screenPt))
                 return true;
-            }
-        }
-
         return false;
     }
 
@@ -1165,8 +924,7 @@ internal sealed class AiActionPickerPopup : Form
         foreach (Control child in root.Controls)
         {
             yield return child;
-            foreach (var nested in GetAllControls(child))
-                yield return nested;
+            foreach (var nested in GetAllControls(child)) yield return nested;
         }
     }
 
@@ -1176,175 +934,117 @@ internal sealed class AiActionPickerPopup : Form
         SendMessage(MiddleClickHost?.Handle ?? Handle, WM_NCLBUTTONDOWN, (IntPtr)HTCAPTION, IntPtr.Zero);
     }
 
-    private Button CreateSettingsButton()
+    private static void DisposeChildControls(Control parent)
     {
-        var settingsButton = new Button
-        {
-            Text = "⚙",
-            AccessibleName = "打开设置",
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.Transparent,
-            ForeColor = UiTheme.TextSecondary,
-            Font = new Font("Segoe UI Symbol", 11f),
-            Cursor = Cursors.Hand,
-            TabStop = false,
-            Margin = new Padding(0),
-            TextAlign = ContentAlignment.MiddleCenter
-        };
-        settingsButton.FlatAppearance.BorderSize = 0;
-        settingsButton.FlatAppearance.MouseOverBackColor = UiTheme.ButtonHoverFill;
-        settingsButton.FlatAppearance.MouseDownBackColor = UiTheme.ButtonPressedFill;
-        settingsButton.Click += (_, _) =>
-        {
-            _suppressAutoHide = true;
-            try
-            {
-                Hide();
-                ShowSettings?.Invoke();
-            }
-            finally
-            {
-                _suppressAutoHide = false;
-            }
-        };
-        return settingsButton;
+        foreach (Control child in parent.Controls.Cast<Control>().ToArray())
+            child.Dispose();
+        parent.Controls.Clear();
     }
 
-    private static Label CreateGroupHeader(string text) => new()
+    private Button CreateSettingsButton()
     {
-        Text = text,
-        Dock = DockStyle.Fill,
-        Font = UiTheme.CreateFont(9f, FontStyle.Bold),
-        ForeColor = UiTheme.TextSecondary,
-        TextAlign = ContentAlignment.MiddleLeft,
-        Margin = new Padding(0, 0, 0, 2)
-    };
+        var btn = new FileSearchIconButton(FileSearchGlyph.Settings, "打开设置")
+        {
+            Cursor = Cursors.Hand, TabStop = false, Margin = Padding.Empty
+        };
+        _toolTips.SetToolTip(btn, "打开设置");
+        btn.Click += (_, _) =>
+        {
+            _suppressAutoHide = true;
+            try { Hide(); ShowSettings?.Invoke(); }
+            finally { _suppressAutoHide = false; }
+        };
+        return btn;
+    }
+
+    private Button CreateCloseButton()
+    {
+        var btn = new FileSearchIconButton(FileSearchGlyph.Close, "关闭（Esc）")
+        {
+            Cursor = Cursors.Hand, TabStop = false, Margin = Padding.Empty
+        };
+        _toolTips.SetToolTip(btn, "关闭（Esc）");
+        btn.Click += (_, _) => Hide();
+        return btn;
+    }
+
+    private (Panel Host, Label Title) CreateGroupHeader(string text, string hint)
+    {
+        var panel = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = UiTheme.Card };
+        var title = new Label
+        {
+            Text = text,
+            AutoSize = false,
+            Dock = DockStyle.Fill,
+            Font = UiTheme.CreateFont(8.5f, FontStyle.Bold),
+            ForeColor = UiTheme.TextSecondary,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Padding = new Padding(UiScaleHelper.Scale(this, 4), 0, 0, 0),
+            Margin = Padding.Empty
+        };
+        var sub = new Label
+        {
+            Text = hint,
+            AutoSize = true,
+            Dock = DockStyle.Right,
+            Font = UiTheme.CreateFont(8f),
+            ForeColor = Color.FromArgb(148, 163, 184),
+            TextAlign = ContentAlignment.MiddleRight,
+            Padding = new Padding(0, 0, UiScaleHelper.Scale(this, 4), 0),
+            Margin = Padding.Empty
+        };
+        panel.Controls.Add(title);
+        panel.Controls.Add(sub);
+        return (panel, title);
+    }
 
     private FlowLayoutPanel CreateListPanel() => new()
     {
         Dock = DockStyle.Fill,
-        // 始终可滚：内容少时不出现条，内容被截断时一定能滚到底
         AutoScroll = true,
         FlowDirection = FlowDirection.TopDown,
         WrapContents = false,
         Padding = new Padding(0, 0, 0, UiScaleHelper.Scale(this, ListBottomPadding)),
-        Margin = new Padding(0)
+        Margin = Padding.Empty
     };
 
-    private Label CreateEmptyLabel(string text) => new()
+    protected override void Dispose(bool disposing)
     {
-        Text = text,
-        AutoSize = false,
-        Height = UiScaleHelper.Scale(this, 28),
-        Dock = DockStyle.Top,
-        ForeColor = UiTheme.TextMuted,
-        TextAlign = ContentAlignment.MiddleLeft,
-        Margin = new Padding(0),
-        Font = UiTheme.CreateFont(9f)
-    };
+        if (disposing)
+        {
+            _toolTips.Dispose();
+            _faviconService.Dispose();
+        }
+        base.Dispose(disposing);
+    }
 
-    private static Color DotColorFor(AiActionKind kind) => kind switch
+    private abstract class ActionControlBase : Control
     {
-        AiActionKind.Prompt => PromptDot,
-        AiActionKind.Skill => SkillDot,
-        _ => ToolDot
-    };
+        protected bool Highlighted;
 
-    private sealed class ActionItemControl : Control
-    {
-        private bool _highlighted;
-
-        public ActionItemControl(AiActionSelection selection)
+        protected ActionControlBase(AiActionSelection selection)
         {
             Selection = selection;
             DoubleBuffered = true;
             Cursor = Cursors.Hand;
-            Font = UiTheme.CreateFont(9.5f);
         }
 
         public AiActionSelection Selection { get; }
 
         public void SetHighlighted(bool highlighted)
         {
-            if (_highlighted == highlighted)
-                return;
-
-            _highlighted = highlighted;
+            if (Highlighted == highlighted) return;
+            Highlighted = highlighted;
             Invalidate();
         }
 
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            e.Graphics.Clear(Parent?.BackColor ?? UiTheme.Card);
-            // 悬停高亮时用高速抗锯齿，降低手势拖动时的重绘成本
-            e.Graphics.SmoothingMode = _highlighted
-                ? System.Drawing.Drawing2D.SmoothingMode.HighSpeed
-                : System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-
-            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-            using var backBrush = new SolidBrush(_highlighted
-                ? UiTheme.SelectionFill
-                : UiTheme.Card);
-            using var borderPen = new Pen(_highlighted
-                ? UiTheme.Accent
-                : UiTheme.BorderSubtle);
-            using var path = CreateRoundRect(rect, LogicalScale(8));
-            e.Graphics.FillPath(backBrush, path);
-            e.Graphics.DrawPath(borderPen, path);
-
-            // 类型色点
-            var dotSize = LogicalScale(8);
-            var padX = LogicalScale(10);
-            var dotX = padX;
-            var dotY = (Height - dotSize) / 2;
-            using (var dotBrush = new SolidBrush(DotColorFor(Selection.Kind)))
-                e.Graphics.FillEllipse(dotBrush, dotX, dotY, dotSize, dotSize);
-
-            var titleColor = UiTheme.TextPrimary;
-            var metaColor = UiTheme.TextMuted;
-            var textLeft = padX + dotSize + LogicalScale(8);
-            var textWidth = Width - textLeft - padX;
-
-            if (Selection.IsSkill)
-            {
-                var titleTop = LogicalScale(5);
-                var titleH = LogicalScale(20);
-                var metaTop = LogicalScale(24);
-                TextRenderer.DrawText(
-                    e.Graphics,
-                    Selection.Name,
-                    Font,
-                    new Rectangle(textLeft, titleTop, textWidth, titleH),
-                    titleColor,
-                    TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-                using var metaFont = new Font(Font.FontFamily, Math.Max(7.5f, Font.Size - 1f));
-                TextRenderer.DrawText(
-                    e.Graphics,
-                    $"{Selection.StepCount} 步",
-                    metaFont,
-                    new Rectangle(textLeft, metaTop, textWidth, LogicalScale(16)),
-                    metaColor,
-                    TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            }
-            else
-            {
-                TextRenderer.DrawText(
-                    e.Graphics,
-                    Selection.Name,
-                    Font,
-                    new Rectangle(textLeft, 0, textWidth, Height),
-                    titleColor,
-                    TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            }
-        }
-
-        private int LogicalScale(int logicalPixels)
+        protected int S(int logicalPixels)
             => (int)Math.Round(logicalPixels * DeviceDpi / 96f, MidpointRounding.AwayFromZero);
 
-        private static System.Drawing.Drawing2D.GraphicsPath CreateRoundRect(Rectangle rect, int radius)
+        protected static GraphicsPath CreateRoundRect(Rectangle rect, int radius)
         {
-            var path = new System.Drawing.Drawing2D.GraphicsPath();
-            var diameter = Math.Max(2, radius * 2);
+            var path = new GraphicsPath();
+            var diameter = Math.Max(2, Math.Min(radius * 2, Math.Min(rect.Width, rect.Height)));
             path.AddArc(rect.X, rect.Y, diameter, diameter, 180, 90);
             path.AddArc(rect.Right - diameter, rect.Y, diameter, diameter, 270, 90);
             path.AddArc(rect.Right - diameter, rect.Bottom - diameter, diameter, diameter, 0, 90);
@@ -1354,97 +1054,210 @@ internal sealed class AiActionPickerPopup : Form
         }
     }
 
-    private sealed class RecentChipControl : Control
+    /// <summary>上栏横向高频系统工具大卡片（语义矢量图标 + 居中名称）。</summary>
+    private sealed class QuickToolCardControl : ActionControlBase
     {
-        private bool _highlighted;
-
-        public RecentChipControl(AiActionSelection selection)
+        public QuickToolCardControl(AiActionSelection selection) : base(selection)
         {
-            Selection = selection;
-            DoubleBuffered = true;
-            Cursor = Cursors.Hand;
-            Font = UiTheme.CreateFont(9f);
-            Width = 80;
-        }
-
-        public AiActionSelection Selection { get; }
-
-        public void SetHighlighted(bool highlighted)
-        {
-            if (_highlighted == highlighted)
-                return;
-
-            _highlighted = highlighted;
-            Invalidate();
-        }
-
-        /// <summary>按完整文字测量自然宽度（含色点与内边距），不修改当前 Width。</summary>
-        public int MeasureNaturalWidth(Graphics g, int maxWidth)
-        {
-            // 不传窄的 proposedSize，避免 TextRenderer 提前按上限截断测量结果
-            var textSize = TextRenderer.MeasureText(
-                g,
-                Selection.Name,
-                Font,
-                new Size(int.MaxValue, Height > 0 ? Height : 32),
-                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-            var pad = LogicalScale(8) * 2 + LogicalScale(7) + LogicalScale(5); // 左右 padding + 色点 + 间距
-            return Math.Min(maxWidth, Math.Max(LogicalScale(52), textSize.Width + pad + LogicalScale(4)));
-        }
-
-        public void MeasurePreferredWidth(Graphics g, int maxWidth)
-        {
-            Width = MeasureNaturalWidth(g, maxWidth);
+            Font = UiTheme.CreateFont(9f, FontStyle.Regular);
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.Clear(Parent?.BackColor ?? UiTheme.Surface);
-            e.Graphics.SmoothingMode = _highlighted
-                ? System.Drawing.Drawing2D.SmoothingMode.HighSpeed
-                : System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            var g = e.Graphics;
+            g.Clear(Parent?.BackColor ?? UiTheme.Card);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
 
-            var rect = new Rectangle(0, 0, Width - 1, Height - 1);
-            using var backBrush = new SolidBrush(_highlighted
-                ? UiTheme.SelectionFill
-                : UiTheme.SurfaceAlt);
-            using var borderPen = new Pen(_highlighted
-                ? UiTheme.Accent
-                : UiTheme.Border);
-            using var path = CreateRoundRect(rect, LogicalScale(14));
-            e.Graphics.FillPath(backBrush, path);
-            e.Graphics.DrawPath(borderPen, path);
+            var rect = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
+            using var path = CreateRoundRect(rect, S(8));
+            using var fill = new SolidBrush(Highlighted ? UiTheme.SelectionFill : Color.FromArgb(248, 250, 252));
+            using var border = new Pen(Highlighted ? UiTheme.Accent : UiTheme.BorderSubtle);
+            g.FillPath(fill, path);
+            g.DrawPath(border, path);
 
-            var padX = LogicalScale(8);
-            var dotSize = LogicalScale(7);
-            var dotY = (Height - dotSize) / 2;
-            using (var dotBrush = new SolidBrush(DotColorFor(Selection.Kind)))
-                e.Graphics.FillEllipse(dotBrush, padX, dotY, dotSize, dotSize);
+            var iconSize = S(15);
+            var gap = S(6);
+            var textSize = TextRenderer.MeasureText(g, Selection.Name, Font, new Size(Math.Max(16, Width - iconSize - S(16)), Height),
+                TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            var totalW = Math.Min(Width - S(12), iconSize + gap + textSize.Width);
+            var startX = Math.Max(S(8), (Width - totalW) / 2);
+            var iconRect = new RectangleF(startX, (Height - iconSize) / 2f, iconSize, iconSize);
+            DrawToolGlyph(g, Selection.Kind, iconRect);
 
-            var textLeft = padX + dotSize + LogicalScale(5);
-            TextRenderer.DrawText(
-                e.Graphics,
-                Selection.Name,
-                Font,
-                new Rectangle(textLeft, 0, Width - textLeft - padX, Height),
-                UiTheme.TextPrimary,
-                TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            var textX = startX + iconSize + gap;
+            var textRect = new Rectangle(textX, 0, Math.Max(8, Width - textX - S(6)), Height);
+            TextRenderer.DrawText(g, Selection.Name, Font, textRect,
+                Highlighted ? UiTheme.AccentText : UiTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
-        private int LogicalScale(int logicalPixels)
-            => (int)Math.Round(logicalPixels * DeviceDpi / 96f, MidpointRounding.AwayFromZero);
-
-        private static System.Drawing.Drawing2D.GraphicsPath CreateRoundRect(Rectangle rect, int radius)
+        private void DrawToolGlyph(Graphics g, AiActionKind kind, RectangleF r)
         {
-            var path = new System.Drawing.Drawing2D.GraphicsPath();
-            var diameter = Math.Max(2, radius * 2);
-            path.AddArc(rect.X, rect.Y, diameter, diameter, 180, 90);
-            path.AddArc(rect.Right - diameter, rect.Y, diameter, diameter, 270, 90);
-            path.AddArc(rect.Right - diameter, rect.Bottom - diameter, diameter, diameter, 0, 90);
-            path.AddArc(rect.X, rect.Bottom - diameter, diameter, diameter, 90, 90);
-            path.CloseFigure();
-            return path;
+            var color = kind switch
+            {
+                AiActionKind.PlainTextPaste => UiTheme.Accent,
+                AiActionKind.ScreenshotOcr => Color.FromArgb(43, 138, 62),
+                _ => Color.FromArgb(217, 119, 6)
+            };
+            using var pen = new Pen(color, Math.Max(1.3f, DeviceDpi / 96f * 1.45f))
+            {
+                StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round
+            };
+            var x = r.X; var y = r.Y; var w = r.Width; var h = r.Height;
+            switch (kind)
+            {
+                case AiActionKind.PlainTextPaste:
+                    g.DrawRectangle(pen, x + w * 0.2f, y + h * 0.18f, w * 0.6f, h * 0.72f);
+                    g.DrawLine(pen, x + w * 0.36f, y + h * 0.12f, x + w * 0.64f, y + h * 0.12f);
+                    g.DrawLine(pen, x + w * 0.34f, y + h * 0.48f, x + w * 0.66f, y + h * 0.48f);
+                    g.DrawLine(pen, x + w * 0.34f, y + h * 0.68f, x + w * 0.56f, y + h * 0.68f);
+                    break;
+                case AiActionKind.ScreenshotOcr:
+                    var c = w * 0.24f;
+                    g.DrawLines(pen, new PointF[] { new(x + w * 0.12f, y + h * 0.12f + c), new(x + w * 0.12f, y + h * 0.12f), new(x + w * 0.12f + c, y + h * 0.12f) });
+                    g.DrawLines(pen, new PointF[] { new(x + w * 0.88f - c, y + h * 0.12f), new(x + w * 0.88f, y + h * 0.12f), new(x + w * 0.88f, y + h * 0.12f + c) });
+                    g.DrawLines(pen, new PointF[] { new(x + w * 0.88f, y + h * 0.88f - c), new(x + w * 0.88f, y + h * 0.88f), new(x + w * 0.88f - c, y + h * 0.88f) });
+                    g.DrawLines(pen, new PointF[] { new(x + w * 0.12f + c, y + h * 0.88f), new(x + w * 0.12f, y + h * 0.88f), new(x + w * 0.12f, y + h * 0.88f - c) });
+                    g.DrawLine(pen, x + w * 0.34f, y + h * 0.38f, x + w * 0.66f, y + h * 0.38f);
+                    g.DrawLine(pen, x + w * 0.50f, y + h * 0.38f, x + w * 0.50f, y + h * 0.70f);
+                    break;
+                default:
+                    g.DrawEllipse(pen, x + w * 0.14f, y + h * 0.14f, w * 0.52f, h * 0.52f);
+                    g.DrawLine(pen, x + w * 0.58f, y + h * 0.58f, x + w * 0.86f, y + h * 0.86f);
+                    break;
+            }
         }
+    }
+
+    /// <summary>下栏 AI 提问 / 网页查询行控件（星标或网站 Favicon/首字圆标 + 右侧去向微标）。</summary>
+    private sealed class ActionItemControl : ActionControlBase
+    {
+        private Image? _favicon;
+        private readonly Font _badgeFont;
+
+        public ActionItemControl(AiActionSelection selection) : base(selection)
+        {
+            Font = UiTheme.CreateFont(9.25f);
+            _badgeFont = UiTheme.CreateFont(7.75f);
+        }
+
+        public void SetFavicon(Image image)
+        {
+            _favicon = image;
+            Invalidate();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) _badgeFont.Dispose();
+            base.Dispose(disposing);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Parent?.BackColor ?? UiTheme.Card);
+            g.SmoothingMode = Highlighted ? SmoothingMode.HighSpeed : SmoothingMode.AntiAlias;
+
+            var rect = new Rectangle(0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
+            if (Highlighted)
+            {
+                using var backBrush = new SolidBrush(UiTheme.SelectionFill);
+                using var path = CreateRoundRect(rect, S(FormStyler.ControlCornerRadius));
+                g.FillPath(backBrush, path);
+
+                var barW = Math.Max(2, S(3));
+                var barPad = S(7);
+                var barRect = new Rectangle(S(2), barPad, barW, Math.Max(4, Height - barPad * 2));
+                using var barPath = CreateRoundRect(barRect, Math.Max(1, barW / 2));
+                using var barBrush = new SolidBrush(UiTheme.Accent);
+                g.FillPath(barBrush, barPath);
+            }
+
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            var iconSize = S(16);
+            var iconLeft = S(10);
+            var iconRect = new Rectangle(iconLeft, (Height - iconSize) / 2, iconSize, iconSize);
+            if (Selection.IsPrompt || Selection.IsSkill)
+                DrawSparkleIcon(g, iconRect);
+            else
+                DrawWebIcon(g, iconRect);
+
+            var rightLimit = Width - S(8);
+            if (Selection.IsPrompt)
+            {
+                var badgeText = Selection.IsWebPrompt ? "网页↗" : "AI";
+                var badgeSize = TextRenderer.MeasureText(g, badgeText, _badgeFont, new Size(S(60), Height),
+                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+                var bw = badgeSize.Width + S(8);
+                var bh = S(17);
+                var bx = Width - bw - S(6);
+                var by = (Height - bh) / 2;
+                var badgeRect = new Rectangle(bx, by, bw, bh);
+                using var badgePath = CreateRoundRect(badgeRect, S(4));
+                using var badgeBg = new SolidBrush(Highlighted ? Color.FromArgb(220, 235, 255) : Color.FromArgb(241, 245, 249));
+                g.FillPath(badgeBg, badgePath);
+                TextRenderer.DrawText(g, badgeText, _badgeFont, badgeRect,
+                    Highlighted ? UiTheme.AccentText : UiTheme.TextMuted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                rightLimit = bx - S(6);
+            }
+
+            var textLeft = iconLeft + iconSize + S(8);
+            var textWidth = Math.Max(8, rightLimit - textLeft);
+            TextRenderer.DrawText(g, Selection.Name, Font, new Rectangle(textLeft, 0, textWidth, Height),
+                Highlighted ? UiTheme.AccentText : UiTheme.TextPrimary,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+        }
+
+        private static void DrawSparkleIcon(Graphics g, Rectangle rect)
+        {
+            var cx = rect.Left + rect.Width / 2f;
+            var cy = rect.Top + rect.Height / 2f;
+            var r = rect.Width * 0.44f;
+            var inner = r * 0.28f;
+            var pts = new PointF[]
+            {
+                new(cx, cy - r), new(cx + inner, cy - inner),
+                new(cx + r, cy), new(cx + inner, cy + inner),
+                new(cx, cy + r), new(cx - inner, cy + inner),
+                new(cx - r, cy), new(cx - inner, cy - inner)
+            };
+            using var brush = new SolidBrush(UiTheme.Accent);
+            g.FillPolygon(brush, pts);
+        }
+
+        private void DrawWebIcon(Graphics g, Rectangle rect)
+        {
+            if (_favicon != null)
+            {
+                try
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.DrawImage(_favicon, rect);
+                    return;
+                }
+                catch { /* fallback to monogram */ }
+            }
+
+            var name = Selection.Name.Trim();
+            var ch = name.Length > 0 ? name[..1].ToUpperInvariant() : "W";
+            var (bg, fg) = WebBadgeColors(ch);
+            using var bgBrush = new SolidBrush(bg);
+            g.FillEllipse(bgBrush, rect);
+            using var font = UiTheme.CreateFont(7.75f, FontStyle.Bold);
+            TextRenderer.DrawText(g, ch, font, rect, fg,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        }
+
+        private static (Color Bg, Color Fg) WebBadgeColors(string ch) => ch switch
+        {
+            "G" => (Color.FromArgb(238, 244, 255), Color.FromArgb(37, 99, 235)),
+            "B" => (Color.FromArgb(230, 247, 245), Color.FromArgb(13, 148, 136)),
+            "政" => (Color.FromArgb(254, 242, 242), Color.FromArgb(220, 38, 38)),
+            "信" => (Color.FromArgb(239, 246, 255), Color.FromArgb(29, 78, 216)),
+            _ => (Color.FromArgb(241, 245, 249), UiTheme.TextSecondary)
+        };
     }
 
     [DllImport("user32.dll")]

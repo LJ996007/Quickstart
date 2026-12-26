@@ -1,9 +1,8 @@
 namespace Quickstart.UI;
 
 using Quickstart.Core;
-using Quickstart.Utils;
 
-/// <summary>Coordinates a transient file list with a separate, reusable preview window.</summary>
+/// <summary>Coordinates a file list with a separate, reusable preview window.</summary>
 internal sealed class ResultPreview
 {
     private readonly Form _host;
@@ -11,54 +10,30 @@ internal sealed class ResultPreview
     private readonly FilePreviewPopup _window;
     private readonly Label _status;
     private readonly Action<FileSearchResult> _remember;
-    private readonly System.Windows.Forms.Timer _activationCheck = new() { Interval = 80 };
+    private readonly bool _lowerFloatingList;
     private bool _restoreTopMost;
     private bool _warm;
     private string? _warning;
 
     public ResultPreview(Form host, ListView list, FilePreviewPopup window, Label status,
-        Action<FileSearchResult> remember, Action separate)
+        Action<FileSearchResult> remember, Action separate, bool lowerFloatingList = true)
     {
         _host = host;
+        _lowerFloatingList = lowerFloatingList;
         _list = list;
         _window = window;
         _status = status;
         _remember = remember;
-        _activationCheck.Tick += CheckForeground;
         window.SeparateRequested += separate;
-        window.Deactivate += (_, _) => CheckActivation();
         window.VisibleChanged += (_, _) =>
         {
             if (window.Visible || host.Disposing || host.IsDisposed) return;
-            _activationCheck.Stop();
             RestoreListOrder();
         };
-        host.Disposed += (_, _) =>
-        {
-            Application.Idle -= WarmOnIdle;
-            _activationCheck.Dispose();
-        };
+        host.Disposed += (_, _) => Application.Idle -= WarmOnIdle;
     }
 
     public bool IsOpen => _window.Visible && _window.Alongside;
-
-    // Focus can pass through a child WebView or be temporarily unset during WM_ACTIVATE.
-    // Coalesce those events before deciding that the user left both windows.
-    public bool CheckActivation()
-    {
-        if (!IsOpen || !_host.Visible || _host.Disposing || _host.IsDisposed) return false;
-        _activationCheck.Stop();
-        _activationCheck.Start();
-        return true;
-    }
-
-    private void CheckForeground(object? sender, EventArgs e)
-    {
-        _activationCheck.Stop();
-        if (!IsOpen || _host.IsDisposed || !_host.Visible || _host.ContainsFocus || _window.ContainsFocus) return;
-        if (!WindowActivator.IsForegroundRoot(_host.Handle) && !WindowActivator.IsForegroundRoot(_window.Handle))
-            _host.Hide();
-    }
 
     public void WarmFor(FileSearchPage page)
     {
@@ -88,7 +63,7 @@ internal sealed class ResultPreview
         _remember(file);
         // The wheel normally floats above other windows. Give both windows the
         // same z-order band so the user can bring either one to the front.
-        if (_host.TopMost)
+        if (_lowerFloatingList && _host.TopMost)
         {
             _restoreTopMost = true;
             _host.TopMost = false;
@@ -111,7 +86,6 @@ internal sealed class ResultPreview
 
     public void Reset()
     {
-        _activationCheck.Stop();
         Application.Idle -= WarmOnIdle;
         ClearWarning();
         if (IsOpen)

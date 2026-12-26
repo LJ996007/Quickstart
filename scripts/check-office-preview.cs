@@ -23,7 +23,7 @@ static class PreviewChecks
         var title = Field<Label>(pane, "_title");
         var toolbar = Field<TableLayoutPanel>(pane, "_toolbar");
         var body = Field<Panel>(pane, "_body");
-        var rowHeight = (int)Math.Round(36 * pane.DeviceDpi / 96d);
+        var rowHeight = (int)Math.Round(27 * pane.DeviceDpi / 96d);
         Check(title.Parent == toolbar, "Filename is not in the action row");
         Check(Math.Abs(toolbar.Height - rowHeight) <= 1 && body.Top <= rowHeight + 8 * pane.DeviceDpi / 96d,
             $"Preview header wastes vertical space: toolbar={toolbar.Bounds}, body={body.Bounds}");
@@ -86,6 +86,192 @@ static class PreviewChecks
             JsonSerializer.Serialize(new { type = "mouseReleased", x, y, button = "left", clickCount = 1 }));
         await Js(web, "window.quickstartCopy(true)");
         await Until(() => Clipboard.GetText().Trim() == "核验数据 20", "Clicking the last visible tab did not activate its worksheet");
+    }
+
+    static async Task CheckResizedSheet(string root, Form window, OfficePreviewPane pane, WebView2 web)
+    {
+        var type = window.GetType();
+        var originalSize = window.Size;
+        // Widths stored by the pinned xlsx writer for the wide-sheet fixture.
+        const double normalColumn = 6 * 16.83203125;
+        const double wideColumn = 6 * 24.83203125;
+        double ColumnWidth(int col) => col == 2 ? wideColumn : normalColumn;
+        double ColumnStart(int col) => 60 + col * normalColumn + (col > 2 ? wideColumn - normalColumn : 0);
+        double RowStart(int row) => 24 + row * 24;
+        double SnapScroll(double raw, Func<int, double> size, int count)
+        {
+            if (raw <= 0) return 0;
+            var total = 0d;
+            for (var index = 0; index < count; index++)
+            {
+                total += size(index);
+                if (total > raw) break;
+            }
+            return total;
+        }
+        const double sheetWidth = 60 + 7 * normalColumn + wideColumn + 18;
+
+        type.GetMethod("ShowFile")!.Invoke(window, [Path.Combine(root, "缩放 测试.xlsx"), Screen.FromControl(window).WorkingArea]);
+        await Until(() => Field<OfficePreviewDocument?>(pane, "_document")?.Name == "缩放 测试.xlsx" && Field<bool>(pane, "_ready"),
+            "Resizable XLSX did not render");
+        var dpi = window.DeviceDpi / 96d;
+
+        async Task Resize(double logicalWidth, double expectedZoom)
+        {
+            window.Size = new Size((int)Math.Round(logicalWidth * dpi), originalSize.Height);
+            type.GetMethod("OnResizeEnd", Private)!.Invoke(window, [EventArgs.Empty]);
+            await UntilJs(web, $$"""
+                (() => {
+                  const content = document.querySelector('#content');
+                  const wrapper = document.querySelector('.vue-office-excel');
+                  if (!content || !wrapper) return false;
+                  const wanted = Math.max(0.8, Math.min(1, content.clientWidth / {{sheetWidth}}));
+                  return Math.abs(wanted - {{expectedZoom}}) < 0.01
+                    && Math.abs((Number(wrapper.style.zoom) || 1) - wanted) < 0.003;
+                })()
+                """, $"Workbook did not refit at {logicalWidth} logical px");
+        }
+
+        async Task SetSheetScroll(double left, double top)
+        {
+            await Js(web, $$"""
+                (() => {
+                  const h = document.querySelector('.x-spreadsheet-scrollbar.horizontal');
+                  const v = document.querySelector('.x-spreadsheet-scrollbar.vertical');
+                  h.scrollLeft = {{left}}; h.dispatchEvent(new Event('scroll'));
+                  v.scrollTop = {{top}}; v.dispatchEvent(new Event('scroll'));
+                })()
+                """);
+            await UntilJs(web, $$"""
+                (() => {
+                  const h = document.querySelector('.x-spreadsheet-scrollbar.horizontal');
+                  const v = document.querySelector('.x-spreadsheet-scrollbar.vertical');
+                  return Math.abs(h.scrollLeft - {{left}}) < 0.5 && Math.abs(v.scrollTop - {{top}}) < 0.5;
+                })()
+                """, "Workbook scrollbars did not move");
+            await Task.Delay(80);
+        }
+
+        async Task Dispatch(string kind, double x, double y, bool held = false)
+            => await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent",
+                JsonSerializer.Serialize(new { type = kind, x, y, button = "left", buttons = held ? 1 : 0, clickCount = 1 }));
+
+        async Task<(double x, double y, double zoom, double scrollLeft, double scrollTop)> CellPoint(int col, int row)
+        {
+            using var geometry = JsonDocument.Parse(await Js(web, """
+                (() => {
+                  const grid = document.querySelector('.x-spreadsheet-overlayer').getBoundingClientRect();
+                  const h = document.querySelector('.x-spreadsheet-scrollbar.horizontal');
+                  const v = document.querySelector('.x-spreadsheet-scrollbar.vertical');
+                  return { left:grid.left, top:grid.top, zoom:Number(document.querySelector('.vue-office-excel').style.zoom)||1,
+                    scrollLeft:h.scrollLeft, scrollTop:v.scrollTop };
+                })()
+                """));
+            var g = geometry.RootElement;
+            var zoom = g.GetProperty("zoom").GetDouble();
+            // The pinned renderer advances its scroll origin to the next row/column boundary.
+            var scrollLeft = SnapScroll(g.GetProperty("scrollLeft").GetDouble(), ColumnWidth, 8);
+            var scrollTop = SnapScroll(g.GetProperty("scrollTop").GetDouble(), _ => 24, 40);
+            return (g.GetProperty("left").GetDouble() + (ColumnStart(col) + ColumnWidth(col) / 2 - scrollLeft) * zoom,
+                g.GetProperty("top").GetDouble() + (RowStart(row) + 12 - scrollTop) * zoom,
+                zoom, scrollLeft, scrollTop);
+        }
+
+        async Task<string> ReadCopiedText()
+        {
+            await Js(web, "window.quickstartCopy(false)");
+            var copied = "";
+            await Until(() =>
+            {
+                try { copied = Clipboard.GetText(); return copied.Length > 0; }
+                catch (System.Runtime.InteropServices.ExternalException) { return false; }
+            }, "Floating copy did not copy the selected cells", 3000);
+            return copied;
+        }
+
+        async Task CheckCopyButton(int firstCol, int firstRow, int lastCol, int lastRow, double zoom, double scrollLeft, double scrollTop)
+        {
+            using var state = JsonDocument.Parse(await Js(web, """
+                (() => {
+                  const button = document.querySelector('#selection-copy').getBoundingClientRect();
+                  const viewport = document.querySelector('#content').getBoundingClientRect();
+                  const grid = document.querySelector('.x-spreadsheet-overlayer').getBoundingClientRect();
+                  return { button:[button.left,button.top], hidden:document.querySelector('#selection-copy').hidden,
+                    style:[document.querySelector('#selection-copy').style.left,document.querySelector('#selection-copy').style.top],
+                    offset:[document.querySelector('#selection-copy').offsetWidth,document.querySelector('#selection-copy').offsetHeight],
+                    viewport:[viewport.left,viewport.top,viewport.right,viewport.bottom], grid:[grid.left,grid.top] };
+                })()
+                """));
+            var s = state.RootElement;
+            var button = s.GetProperty("button");
+            var offset = s.GetProperty("offset");
+            var viewport = s.GetProperty("viewport");
+            var grid = s.GetProperty("grid");
+            var left = grid[0].GetDouble() + (ColumnStart(firstCol) - scrollLeft) * zoom;
+            var right = grid[0].GetDouble() + (ColumnStart(lastCol) + ColumnWidth(lastCol) - scrollLeft) * zoom;
+            var top = grid[1].GetDouble() + (RowStart(firstRow) - scrollTop) * zoom;
+            var bottom = grid[1].GetDouble() + (RowStart(lastRow) + 24 - scrollTop) * zoom;
+            var width = offset[0].GetDouble();
+            var height = offset[1].GetDouble();
+            var expectedX = Math.Max(viewport[0].GetDouble() + 8,
+                Math.Min(right + 8, viewport[2].GetDouble() - width - 8));
+            var above = top - height - 6;
+            var expectedY = above > viewport[1].GetDouble() + 6 ? above
+                : Math.Min(bottom + 6, viewport[3].GetDouble() - height - 8);
+            Check(Math.Abs(button[0].GetDouble() - expectedX) < 1.5 && Math.Abs(button[1].GetDouble() - expectedY) < 1.5,
+                $"Copy button drifted from cells ({firstCol},{firstRow})-({lastCol},{lastRow}) at zoom {zoom}: actual={button} expected=({expectedX},{expectedY}) state={state.RootElement}");
+        }
+
+        async Task ClickCell(int col, int row, string expected, double expectedZoom)
+        {
+            var point = await CellPoint(col, row);
+            Check(Math.Abs(point.zoom - expectedZoom) < 0.01, $"Unexpected zoom {point.zoom}, wanted {expectedZoom}");
+            Clipboard.Clear();
+            await Dispatch("mousePressed", point.x, point.y);
+            await Dispatch("mouseReleased", point.x, point.y);
+            await UntilJs(web, "!document.querySelector('#selection-copy').hidden", "Clicking a resized cell did not show copy");
+            await Task.Delay(150);
+            await CheckCopyButton(col, row, col, row, point.zoom, point.scrollLeft, point.scrollTop);
+            var copied = await ReadCopiedText();
+            Check(copied == expected, $"Click at ({point.x:F1},{point.y:F1}), zoom {point.zoom} selected '{copied}', wanted '{expected}'");
+        }
+
+        try
+        {
+            await Resize(420, 0.8);
+            await ClickCell(3, 4, "R5C4", 0.8);
+            var from = await CellPoint(1, 2);
+            var to = await CellPoint(3, 4);
+            Clipboard.Clear();
+            await Dispatch("mousePressed", from.x, from.y, true);
+            await Dispatch("mouseMoved", (from.x + to.x) / 2, (from.y + to.y) / 2, true);
+            await Dispatch("mouseMoved", to.x, to.y, true);
+            await Dispatch("mouseReleased", to.x, to.y);
+            await UntilJs(web, "!document.querySelector('#selection-copy').hidden", "Dragging a resized range did not show copy");
+            await Task.Delay(150);
+            await CheckCopyButton(1, 2, 3, 4, from.zoom, from.scrollLeft, from.scrollTop);
+            var range = await ReadCopiedText();
+            var wantedRange = string.Join("\r\n", Enumerable.Range(2, 3).Select(row =>
+                string.Join("\t", Enumerable.Range(1, 3).Select(col => $"R{row + 1}C{col + 1}"))));
+            Check(range == wantedRange, $"Dragging at zoom {from.zoom} selected '{range}', wanted '{wantedRange}'");
+
+            // The renderer snaps its scroll origin to column and row boundaries.
+            await SetSheetScroll(normalColumn * 2, 24 * 6);
+            await ClickCell(4, 8, "R9C5", 0.8);
+            await SetSheetScroll(0, 0);
+            await Resize(900, 0.95);
+            await ClickCell(3, 4, "R5C4", 0.95);
+            await Resize(1080, 1);
+            await ClickCell(3, 4, "R5C4", 1);
+            await Resize(420, 0.8);
+            await ClickCell(3, 4, "R5C4", 0.8);
+            Console.WriteLine("PASS resized workbook: click, drag range, floating copy position and internal scroll at 0.8, 0.95 and 1x.");
+        }
+        finally
+        {
+            window.Size = originalSize;
+            type.GetMethod("OnResizeEnd", Private)!.Invoke(window, [EventArgs.Empty]);
+        }
     }
 
     static async Task CheckStandalone(string root, string docx, Form owner)
@@ -167,6 +353,7 @@ static class PreviewChecks
         await Js(web, "document.querySelector('#selection-copy').click()");
         await Until(() => Clipboard.GetText() == "中文测试", "Floating copy did not write plain cell text");
         await CheckSheetTabOverflow(web);
+        await CheckResizedSheet(root, window, pane, web);
         ShowFile(Path.Combine(root, "预览 测试.xlsm"));
         await Until(() => Field<OfficePreviewDocument?>(pane, "_document")?.Kind == "xlsm" && Field<bool>(pane, "_ready"), "Standalone XLSM did not render");
         await CheckSheetTabOverflow(web);
@@ -231,7 +418,7 @@ static class PreviewChecks
         var type = typeof(OfficePreviewPane).Assembly.GetType("Quickstart.UI.RadialFolderBrowserPopup")!;
         using var browser = (Form)Activator.CreateInstance(type, config)!;
         using var search = new FileSearchPopup(config, new ProcessLauncher(config));
-        var embedded = Field<OfficePreviewPane>(search, "_preview");
+        var searchPane = Field<OfficePreviewPane>(search, "_preview");
         var list = Field<ListView>(browser, "_results");
         var displayed = new List<string>();
         var previewEvent = typeof(OfficePreviewPane).GetEvent("FilePreviewed", BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -319,7 +506,7 @@ static class PreviewChecks
                 Check(Field<Label>(preview, "_message").Visible && displayed.Count == count, "Failed previews entered history");
                 browser.Hide();
                 Check(Field<OfficePreviewDocument?>(preview, "_document") == null, "Hidden preview retained the document");
-                Check(web.CoreWebView2.BrowserProcessId == Field<WebView2>(embedded, "_web").CoreWebView2.BrowserProcessId,
+                Check(web.CoreWebView2.BrowserProcessId == Field<WebView2>(searchPane, "_web").CoreWebView2.BrowserProcessId,
                     "The two preview windows did not reuse the warmed browser process");
                 await search.ShowFolderAsync(folder);
                 var results = Field<ListView>(search, "_results");
@@ -327,14 +514,15 @@ static class PreviewChecks
                 results.Focus(); item.Selected = true;
                 var cell = item.SubItems[0].Bounds;
                 typeof(Control).GetMethod("OnMouseClick", Private)!.Invoke(results, [new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 4, cell.Top + cell.Height / 2, 0)]);
-                Check(Field<string?>(embedded, "_path") == Path.Combine(folder, word), "Search click deferred selection");
-                await Until(() => Field<bool>(embedded, "_ready"), "Embedded Word preview failed");
-                CheckCompactHeader(embedded);
+                Check(Field<string?>(searchPane, "_path") == Path.Combine(folder, word), "Search click deferred selection");
+                await Until(() => Field<bool>(searchPane, "_ready"), "Independent Word preview failed");
+                CheckCompactHeader(searchPane);
                 results.Items.Cast<ListViewItem>().Single(row => row.Text == excel).Selected = true;
-                await Until(() => Field<OfficePreviewDocument?>(embedded, "_document")?.Kind == "xlsx" && Field<bool>(embedded, "_ready"), "Search keyboard selection failed");
+                typeof(Control).GetMethod("OnKeyUp", Private)!.Invoke(results, [new KeyEventArgs(Keys.Down)]);
+                await Until(() => Field<OfficePreviewDocument?>(searchPane, "_document")?.Kind == "xlsx" && Field<bool>(searchPane, "_ready"), "Search keyboard selection failed");
                 Check(displayed.Skip(count).SequenceEqual(new[] { Path.Combine(folder, word), Path.Combine(folder, excel) }), "Search previews did not record the displayed paths");
                 Field<CheckBox>(search, "_previewEnabled").Checked = false;
-                Check(Field<OfficePreviewDocument?>(embedded, "_document") == null, "Collapsing search preview retained a document");
+                Check(Field<OfficePreviewDocument?>(searchPane, "_document") == null, "Collapsing search preview retained a document");
                 Console.WriteLine("PASS directory and search input, shared browser, duplicate reads, image dimensions, latest document, PDF, ready-only preview history and hide cleanup.");
             }
             catch (Exception ex) { Console.Error.WriteLine(ex); result = 1; }
@@ -350,7 +538,7 @@ static class PreviewChecks
                 Directory.CreateDirectory(Path.Combine(AppPaths.Root, "office-preview", "webview"));
                 var clock = Stopwatch.StartNew();
                 await (Task)typeof(FileSearchPopup).GetMethod("WarmPreviewIfPreviouslyUsedAsync", Private)!.Invoke(search, null)!;
-                Check(!search.Visible && Field<WebView2>(embedded, "_web").CoreWebView2 != null, "Hidden tray warmup did not initialize the preview");
+                Check(!search.Visible && Field<WebView2>(searchPane, "_web").CoreWebView2 != null, "Hidden tray warmup did not initialize the preview");
                 Console.WriteLine($"PERF idle WebView2 startup {clock.ElapsedMilliseconds} ms");
                 var area = Screen.PrimaryScreen!.WorkingArea;
                 type.GetMethod("ShowFolder")!.Invoke(browser, [folder, "预览", new Rectangle(area.Left + 10, area.Top + 24, 140, 60)]);
@@ -413,6 +601,7 @@ static class PreviewChecks
                 var stopwatch = Stopwatch.StartNew();
                 list.Focus();
                 list.Items[0].Selected = true;
+                typeof(Control).GetMethod("OnKeyUp", Private)!.Invoke(list, [new KeyEventArgs(Keys.Down)]);
                 await Until(() => Field<bool>(pane, "_ready"), "DOCX did not render: " + Field<Label>(pane, "_message").Text);
                 var web = Field<WebView2>(pane, "_web");
                 CheckCompactHeader(pane);
@@ -431,12 +620,17 @@ static class PreviewChecks
                     await Until(() => Field<bool>(pane, "_ready"), "Excel did not render: " + Field<Label>(pane, "_message").Text);
                     Console.WriteLine($"PASS {extension.ToUpperInvariant()} preview: {stopwatch.ElapsedMilliseconds} ms");
                     await Js(web, "window.quickstartCopy(true)");
-                    await Until(() => Clipboard.ContainsText() && Clipboard.GetText().Contains("中文测试\t0\t")
-                        && (Clipboard.GetText().Contains("1,234.50") || (extension == "xls" && Clipboard.GetText().Contains("1234.5"))), "Excel formatting/zero/Chinese copy failed");
-                    Check(Clipboard.GetText().Contains("合同条款\t2\t2469"), "Cached formula value missing");
+                    // Read once per attempt so every assertion checks the same clipboard snapshot.
+                    var copied = "";
+                    await Until(() =>
+                    {
+                        copied = Clipboard.GetText();
+                        return copied.Contains("中文测试\t0\t") &&
+                            (copied.Contains("1,234.50") || (extension == "xls" && copied.Contains("1234.5")));
+                    }, "Excel formatting/zero/Chinese copy failed");
+                    Check(copied.Contains("合同条款\t2\t2469"), "Cached formula value missing");
                     if (extension != "xls")
                     {
-                        var copied = Clipboard.GetText();
                         Check(copied.Contains("报价得分\t27.80\t27.98\r\n百分比和千分位\t27.8%\t2,469.50\r\n零值和日期\t-\t2025-12-09\r\n逻辑和文本\tFALSE\t=A1\r\n公式错误\t#DIV/0!"),
                             $"{extension} formatted formula results missing from copied text:\n{copied}");
                         Check(await Js(web, "['27.80', '27.98', 'FALSE', '=A1'].every(text => previewCanvasText.has(text))") == "true",
@@ -468,16 +662,29 @@ static class PreviewChecks
                 Check(ReferenceEquals(web, Field<WebView2>(pane, "_web")), "Browser was recreated per document");
                 var toggle = Field<CheckBox>(popup, "_previewEnabled");
                 toggle.Checked = false;
-                Check(Field<SplitContainer>(popup, "_split").Panel2Collapsed && Field<OfficePreviewDocument?>(pane, "_document") == null, "Hidden preview retained old document");
-                toggle.Checked = true;
-                var split = Field<SplitContainer>(popup, "_split");
-                // The responsive layout budgets useful pane widths instead of a fixed divider position.
-                Check(!split.Panel2Collapsed && split.Panel1.Width >= 360 * popup.DeviceDpi / 96d &&
-                    split.Panel2.Width >= 300 * popup.DeviceDpi / 96d, "DPI-scaled list/preview panes are too narrow");
-                // A user selection must drive the real debounced search-to-preview route.
+                Check(!Field<bool>(popup, "_previewExpanded") && Field<OfficePreviewDocument?>(pane, "_document") == null, "Hidden preview retained old document");
+                popup.Size = popup.MinimumSize;
+                popup.Activate();
                 list.Focus(); list.Items[1].Selected = true;
-                await Until(() => Field<OfficePreviewDocument?>(pane, "_document")?.Kind == "xlsx" && Field<bool>(pane, "_ready"), "Search selection did not trigger preview");
-                Console.WriteLine("PASS search integration: selection preview, collapsed-state cleanup, DPI split, active-sheet and selected-cell copy.");
+                Check(list.Focused, "Could not focus the search fixture before preview");
+                var cell = list.Items[1].SubItems[0].Bounds;
+                void ClickResult() => typeof(Control).GetMethod("OnMouseClick", Private)!.Invoke(list,
+                    [new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 4, cell.Top + cell.Height / 2, 0)]);
+                ClickResult();
+                Check(!Field<bool>(popup, "_previewExpanded"), "Disabled auto-preview expanded the preview pane");
+                toggle.Checked = true;
+                ClickResult();
+                Check(list.Focused, "Opening the embedded split-pane preview took focus from the list");
+                await Until(() => Field<OfficePreviewDocument?>(pane, "_document")?.Kind == "xlsx" && Field<bool>(pane, "_ready"), "Narrow search did not preview Excel");
+                Check(Field<bool>(popup, "_previewExpanded") && pane.Visible && pane.FindForm() == popup &&
+                    list.Focused && Screen.FromControl(popup).WorkingArea.Contains(popup.Bounds),
+                    $"Search split-pane preview failed: bounds={popup.Bounds}");
+                var pinSearch = Field<Button>(popup, "_pin");
+                pinSearch.PerformClick();
+                Check(popup.TopMost, "Pin did not set TopMost on search window");
+                pinSearch.PerformClick();
+                Check(!popup.TopMost, "Unpin did not clear TopMost on search window");
+                Console.WriteLine($"PASS split-pane search preview at {popup.DeviceDpi} DPI: bounds={popup.Bounds}, toggle, copy and cleanup.");
                 await pane.PreviewAsync(Path.Combine(root, "损坏.docx"));
                 Check(Field<Label>(pane, "_message").Visible && !Field<Button>(pane, "_copy").Enabled, "Corrupt-file fallback missing");
                 await pane.PreviewAsync(Path.Combine(root, "missing.pdf"));
@@ -594,15 +801,13 @@ static class PreviewChecks
                 await Task.Delay(1000);
                 Check(!Field<Label>(pane, "_message").Visible, "PDF failed to load");
                 CheckCompactHeader(pane);
-                var originalSplit = split.SplitterDistance;
-                foreach (var logicalWidth in new[] { 340, 480 })
+                var originalWidth = popup.Width;
+                foreach (var logicalWidth in new[] { 720, 820 })
                 {
-                    var desired = (int)Math.Round(logicalWidth * popup.DeviceDpi / 96d);
-                    split.SplitterDistance = Math.Clamp(split.Width - split.SplitterWidth - desired, split.Panel1MinSize,
-                        split.Width - split.SplitterWidth - split.Panel2MinSize);
+                    popup.Width = popup.LogicalToDeviceUnits(logicalWidth);
                     CheckCompactHeader(pane);
                 }
-                split.SplitterDistance = originalSplit;
+                popup.Width = originalWidth;
                 using (var chrome = new Bitmap(pane.Width, Math.Min(pane.Height, (int)Math.Round(44 * pane.DeviceDpi / 96d))))
                 {
                     pane.DrawToBitmap(chrome, new Rectangle(0, 0, chrome.Width, chrome.Height));

@@ -256,10 +256,9 @@ static class MiddleClickChecks
                 Call(host, "ShowMiddleSearch", point, source.Handle);
                 var query = Field<TextBox>(host, "_query");
                 var list = Field<ListView>(host, "_results");
-                var split = Field<SplitContainer>(host, "_split");
                 var idle = host.Bounds;
                 Check(host.Visible && query.Focused && !list.Visible && !classic.Visible && !actions.Visible, "Initial focus/visibility");
-                Check(idle.Height <= 48 * host.DeviceDpi / 96 && split.Panel2.Controls.Count == 0, $"Initial window contains extra UI: size={idle.Size}, dpi={host.DeviceDpi}");
+                Check(idle.Height <= 48 * host.DeviceDpi / 96 && Field<Form?>(host, "_standalonePreview")?.Visible != true && !Field<bool>(host, "_previewExpanded"), $"Initial window contains extra UI: size={idle.Size}, dpi={host.DeviceDpi}");
                 void Snapshot(string name)
                 {
                     using var image = new Bitmap(host.Width, host.Height);
@@ -330,34 +329,31 @@ static class MiddleClickChecks
                 var originalBounds = host.Bounds;
                 Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 12, cell.Top + cell.Height / 2, 0));
                 var side = Field<OfficePreviewPane>(host, "_preview");
-                var preview = Field<Form>(host, "_standalonePreview");
                 Check(host.Visible && list.Focused && side.Visible && Field<string>(side, "_path") == file &&
-                    side.FindForm() == preview && preview != host && preview.Owner == null && host.Bounds == originalBounds,
-                    "A click must open a preview window without changing the list or keyboard focus");
+                    side.FindForm() == host && Field<bool>(host, "_previewExpanded"),
+                    "A click must open embedded split-pane preview without losing list keyboard focus");
                 await Until(() => Field<bool>(side, "_ready"), "Preview did not render");
-                preview.Activate();
-                await Task.Delay(120);
-                Check(host.Visible && preview.Visible && Form.ActiveForm == preview, "Preview focus dismissed the list");
+                using (var other = new Form { ShowInTaskbar = false })
+                {
+                    other.Show();
+                    other.Activate();
+                    await Task.Delay(300);
+                    Check(Form.ActiveForm == other && host.Visible && side.Visible,
+                        "Switching to another window dismissed the preview or its list");
+                }
                 host.Activate();
                 list.Focus();
                 await Task.Delay(80);
-                var document = Field<object>(side, "_document");
                 Call(host, "ProcessCmdKey", new Message(), Keys.Space);
                 await Until(() => !host.Visible && Field<Form?>(host, "_standalonePreview") is { Visible: true }, "Space did not open independent preview");
+                var preview = Field<Form>(host, "_standalonePreview");
                 var pane = Field<OfficePreviewPane>(preview, "_pane");
-                Check(pane == side && ReferenceEquals(document, Field<object>(pane, "_document")), "Space reloaded the document");
                 await Until(() => Field<bool>(pane, "_ready"), "Document did not render");
                 Field<Button>(pane, "_back").PerformClick();
                 await Until(() => host.Visible && list.SelectedItems.Count == 1, "Back did not restore selection");
                 Check(query.Text == "Quickstart中键长文件名预览测试" && ((FileSearchResult)list.SelectedItems[0].Tag!).FullPath == file, "Lost preview origin");
-                Call(list, "OnMouseClick", new MouseEventArgs(MouseButtons.Left, 1, cell.Left + 12, cell.Top + cell.Height / 2, 0));
-                await Until(() => preview.Visible && host.Visible, "Could not preview twice");
-                Field<Button>(side, "_pin").PerformClick();
-                host.Hide();
-                Check(preview.Visible && preview.TopMost && !host.Visible, "Pinned preview did not survive closing the list");
-                Field<Button>(side, "_pin").PerformClick();
-                Field<Button>(pane, "_close").PerformClick();
-                await Until(() => host.Visible && list.SelectedItems.Count == 1, "Close lost search");
+                Call(host, "ProcessCmdKey", new Message(), Keys.Escape);
+                Check(host.Visible && !Field<bool>(host, "_previewExpanded"), "First Escape did not collapse embedded preview");
                 if (args.Contains("--live"))
                 {
                     query.Text = Path.GetFileNameWithoutExtension(appLink);

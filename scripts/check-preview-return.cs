@@ -85,15 +85,16 @@ class ReturnChecks
         public void Dispose() { if (Handle != 0) ReleaseHandle(); }
     }
 
-    static async Task Run(Form source, ConfigManager config, string root, bool middle, bool baseline, int cold)
+    static async Task Run(Form source, ConfigManager config, string root, string mode, bool baseline, int cold)
     {
-        var label=(middle?"middle":"right")+"-"+cold;
+        var search = mode != "right";
+        var label=mode+"-"+cold;
         var folder=Directory.CreateDirectory(Path.Combine(root,label)).FullName;
         var changed=Path.Combine(folder,"匹配-new.md");
         if(File.Exists(changed)) File.Delete(changed);
         for(int i=0;i<72;i++) File.WriteAllText(Path.Combine(folder,$"匹配-{i:D2}.md"),"# 预览 "+i);
         File.WriteAllText(Path.Combine(folder,"不同.md"),"# 其他");
-        using var host=middle?(Form)new FileSearchPopup(config,new ProcessLauncher(config),true):
+        using var host=search?(Form)new FileSearchPopup(config,new ProcessLauncher(config),mode=="middle"):
             (Form)Activator.CreateInstance(typeof(FileSearchPopup).Assembly.GetType("Quickstart.UI.RadialFolderBrowserPopup")!,config)!;
         var query=Field<TextBox>(host,"_query");
         var list=Field<ListView>(host,"_results");
@@ -105,7 +106,12 @@ class ReturnChecks
         {
             paint.First = null;
             paint.CapturePath = Path.Combine(root,$"{label}-paint-open{pass}.png");
-            if(middle) Call(host,"ShowMiddleSearch",anchor,source.Handle);
+            if(mode=="middle") Call(host,"ShowMiddleSearch",anchor,source.Handle);
+            else if(mode=="left")
+            {
+                ((FileSearchPopup)host).ShowSearch(detectDialog:false);
+                host.Size = host.MinimumSize;
+            }
             else Call(host,"ShowFolder",folder,"目录",new Rectangle(anchor,new Size(100,40)));
             query.Update();
             Console.WriteLine($"{label} open{pass} firstPaint={paint.First} settled={query.RectangleToScreen(query.ClientRectangle)}");
@@ -115,7 +121,7 @@ class ReturnChecks
             if(pass==0) host.Hide();
         }
         query.HandleCreated -= paint.Attach;
-        if(middle) await (Task)Call(host,"BrowseFolderAsync",folder)!;
+        if(search) await (Task)Call(host,"BrowseFolderAsync",folder)!;
         await Until(()=>list.Items.Count==73,"Folder did not load");
         list.Focus();
         paint.CapturePath = Path.Combine(root,label+"-paint-folder.png");
@@ -149,16 +155,17 @@ class ReturnChecks
             var widths=list.Columns.Cast<ColumnHeader>().Select(c=>c.Width).ToArray();
             var cell=row.SubItems[0].Bounds;
             var click=new MouseEventArgs(MouseButtons.Left,1,cell.Left+8,cell.Top+cell.Height/2,0);
-            if(middle) Call(list,"OnMouseClick",click); else Call(host,"OnResultClick",list,click);
+            if(search) Call(list,"OnMouseClick",click); else Call(host,"OnResultClick",list,click);
             if(!baseline)
             {
                 var pane=Field<OfficePreviewPane>(host,"_preview");
-                Check(host.Visible && list.Visible && pane.Visible && pane.FindForm()!=host,"Click hid the list or embedded the preview");
+                Check(host.Visible && list.Visible && pane.Visible && pane.FindForm()==host,"Click did not expand the embedded split-pane preview");
+                widths=list.Columns.Cast<ColumnHeader>().Select(c=>c.Width).ToArray();
                 list.Focus();
                 Call(host,"ProcessCmdKey",new Message(),Keys.Space);
             }
-            await Until(()=>!host.Visible && Field<Form?>(host,middle?"_standalonePreview":"_previewPopup") is {Visible:true},"Preview did not open");
-            var popup=Field<Form>(host,middle?"_standalonePreview":"_previewPopup");
+            await Until(()=>!host.Visible && Field<Form?>(host,search?"_standalonePreview":"_previewPopup") is {Visible:true},"Preview did not open");
+            var popup=Field<Form>(host,search?"_standalonePreview":"_previewPopup");
             if(pass==2) File.WriteAllText(changed,"# 已增加");
             if(pass==3) File.Delete(Path.Combine(folder,selected));
             var clears=trace.Clears;
@@ -168,6 +175,7 @@ class ReturnChecks
             void Visible(object? sender, EventArgs e) { if (host.Visible) visibleRows = list.Items.Count; }
             host.VisibleChanged += Visible;
             Field<Button>(Field<OfficePreviewPane>(popup,"_pane"),"_back").PerformClick();
+            Check(!popup.Visible, "Back reopened the preview instead of returning to the list");
             host.VisibleChanged -= Visible;
             var count=list.Items.Count;
             var elapsed=sw.ElapsedMilliseconds;
@@ -216,11 +224,11 @@ class ReturnChecks
         int code=0;
         source.Shown+=async (_,_)=>{
             try { await Task.Delay(120);
-                for(int i=0;i<2;i++) foreach(var middle in new[]{true,false})
+                for(int i=0;i<2;i++) foreach(var mode in new[]{"left","middle","right"})
                 {
-                    var label=(middle?"middle":"right")+"-"+i;
+                    var label=mode+"-"+i;
                     if (!args.Any(a=>a.StartsWith("--case=")) || args.Contains("--case="+label))
-                        await Run(source,config,root,middle,baseline,i);
+                        await Run(source,config,root,mode,baseline,i);
                 }
             } catch(Exception ex){ Console.Error.WriteLine(ex); code=1; }
             finally { source.Close(); }

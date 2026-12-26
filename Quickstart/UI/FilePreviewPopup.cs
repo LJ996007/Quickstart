@@ -17,13 +17,18 @@ internal sealed class FilePreviewPopup : Form
     private Size? _manualSize;
     private Size? _imagePixels;
     private Rectangle _folderBounds;
+    private readonly System.Windows.Forms.Timer _raiseAfterClick = new();
+    private Form? _pairedList;
     private const int ResizeGrip = 6;
 
     public event Action? BackRequested;
     public event Action? OpenRequested;
+    public event Action? NavigatePreviousRequested;
+    public event Action? NavigateNextRequested;
     internal event Action? SeparateRequested;
-    internal bool Alongside { get; private set; }
+    internal bool Alongside => _pairedList != null;
     internal bool Pinned => _pane.Pinned;
+    internal string? CurrentPath => _path;
     protected override bool ShowWithoutActivation => Alongside;
 
     internal static bool CanPreviewFile(FileSearchResult file, out string reason)
@@ -44,14 +49,19 @@ internal sealed class FilePreviewPopup : Form
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = true;
-        BackColor = UiTheme.Card;
         SetStyle(ControlStyles.ResizeRedraw, true);
         DoubleBuffered = true;
-        ForeColor = UiTheme.TextPrimary;
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyPopupFrame(this);
         FormStyler.DisablePopupTransitions(this);
         Controls.Add(_pane);
         _pane.UseStandaloneToolbar(backLabel);
+        _raiseAfterClick.Tick += (_, _) =>
+        {
+            _raiseAfterClick.Stop();
+            if (Visible && _pairedList is { IsDisposed: false, ContainsFocus: true })
+                SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x0013);
+        };
+        Disposed += (_, _) => _raiseAfterClick.Dispose();
         _pane.TitleDragRequested += BeginTitleDrag;
         _pane.MaximizeRequested += (_, _) => ToggleMaximize();
         Resize += (_, _) => _pane.SetMaximized(WindowState == FormWindowState.Maximized);
@@ -64,8 +74,10 @@ internal sealed class FilePreviewPopup : Form
 
         _pane.OpenRequested += (_, _) => OpenRequested?.Invoke();
         _pane.BackRequested += (_, _) => BackRequested?.Invoke();
-        _pane.PinToggled += (_, _) => TopMost = _pane.Pinned;
-        _pane.EscapeRequested += (_, _) => Hide();
+        _pane.NavigatePreviousRequested += (_, _) => NavigatePreviousRequested?.Invoke();
+        _pane.NavigateNextRequested += (_, _) => NavigateNextRequested?.Invoke();
+        _pane.PinToggled += (_, _) => SyncTopMost();
+        _pane.EscapeRequested += (_, _) => HandleEscape();
         _pane.CloseRequested += (_, _) => Hide();
         FormClosing += (_, e) =>
         {
@@ -81,7 +93,7 @@ internal sealed class FilePreviewPopup : Form
         base.SetVisibleCore(value);
         if (!value && wasVisible)
         {
-            Alongside = false;
+            Detach();
             _path = null;
             _imagePixels = null;
             _pane.Clear();
@@ -89,19 +101,39 @@ internal sealed class FilePreviewPopup : Form
     }
 
     public void ShowFile(string path, Rectangle folderBounds)
-        => DisplayFile(path, folderBounds, alongside: false);
+        => DisplayFile(path, folderBounds, null);
 
     internal void ShowBeside(string path, Form list)
     {
-        DisplayFile(path, list.Bounds, alongside: true);
+        DisplayFile(path, list.Bounds, list);
         // On a small display both windows may cover the click point. The list must
         // receive the second click, even when a manually sized preview overlaps it.
         var pointer = Cursor.Position;
-        var behind = !TopMost && list.Bounds.Contains(pointer) && Bounds.Contains(pointer);
+        var behind = TopMost == list.TopMost && list.Bounds.Contains(pointer) && Bounds.Contains(pointer);
         SetWindowPos(Handle, behind ? list.Handle : IntPtr.Zero, 0, 0, 0, 0, 0x0013); // no activation/move/resize
+        if (behind)
+        {
+            // A maximized search can otherwise cover the preview indefinitely.
+            _raiseAfterClick.Interval = SystemInformation.DoubleClickTime + 30;
+            _raiseAfterClick.Start();
+        }
     }
 
-    internal void Detach() => Alongside = false;
+    // A pinned search must not obscure its preview. Once detached, only the
+    // preview's own pin determines whether it stays above other applications.
+    internal void SyncTopMost()
+    {
+        // Reassigning Form.TopMost can activate an already visible preview.
+        var pinned = Pinned || _pairedList?.TopMost == true;
+        if (TopMost != pinned) TopMost = pinned;
+    }
+
+    internal void Detach()
+    {
+        _raiseAfterClick.Stop();
+        _pairedList = null;
+        SyncTopMost();
+    }
 
     internal Task WarmUpAsync()
     {
@@ -109,14 +141,16 @@ internal sealed class FilePreviewPopup : Form
         return _pane.WarmUpAsync();
     }
 
-    private void DisplayFile(string path, Rectangle folderBounds, bool alongside)
+    private void DisplayFile(string path, Rectangle folderBounds, Form? list)
     {
-        Alongside = alongside;
+        _raiseAfterClick.Stop();
+        _pairedList = list;
+        SyncTopMost();
         if (!string.Equals(path, _path, StringComparison.OrdinalIgnoreCase)) _imagePixels = null;
         _path = path;
         _folderBounds = folderBounds;
         Text = Path.GetFileName(path) + " - 文件预览";
-        if (WindowState == FormWindowState.Minimized || (alongside && WindowState == FormWindowState.Maximized))
+        if (WindowState == FormWindowState.Minimized || (Alongside && WindowState == FormWindowState.Maximized))
             WindowState = FormWindowState.Normal;
         // Keep a manually arranged window in place, including on a second monitor.
         if (WindowState == FormWindowState.Normal && (!Visible || _manualSize == null))
@@ -124,7 +158,7 @@ internal sealed class FilePreviewPopup : Form
         _ = _pane.PreviewAsync(path);
         if (!Visible) Show();
         _pane.ReportVisibleDocument();
-        if (!alongside) Activate();
+        if (!Alongside) Activate();
     }
 
     private void ApplyBounds(string path, Rectangle folderBounds)
@@ -155,13 +189,6 @@ internal sealed class FilePreviewPopup : Form
         _manualSize = new Size((int)Math.Round(Width * 96d / DeviceDpi), (int)Math.Round(Height * 96d / DeviceDpi));
     }
 
-    protected override void OnPaintBackground(PaintEventArgs e)
-    {
-        base.OnPaintBackground(e);
-        using var border = new Pen(UiTheme.Border);
-        e.Graphics.DrawRectangle(border, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
-    }
-
     private void BeginTitleDrag(object? sender, MouseEventArgs e)
     {
         if (e.Button == MouseButtons.Left && e.Clicks == 2) { ToggleMaximize(); return; }
@@ -178,11 +205,33 @@ internal sealed class FilePreviewPopup : Form
         WindowState = FormWindowState.Maximized;
     }
 
+    internal void SetNavigationState(bool visible, bool canPrevious, bool canNext)
+        => _pane.SetNavigationState(visible, canPrevious, canNext);
+
+    private void HandleEscape()
+    {
+        if (!Alongside && BackRequested != null) BackRequested.Invoke();
+        else Hide();
+    }
+
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData != Keys.Escape) return base.ProcessCmdKey(ref msg, keyData);
-        Hide();
-        return true;
+        if (keyData == Keys.Escape)
+        {
+            HandleEscape();
+            return true;
+        }
+        if (keyData == (Keys.Alt | Keys.Up))
+        {
+            NavigatePreviousRequested?.Invoke();
+            return true;
+        }
+        if (keyData == (Keys.Alt | Keys.Down))
+        {
+            NavigateNextRequested?.Invoke();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
     }
 
     protected override void WndProc(ref Message m)

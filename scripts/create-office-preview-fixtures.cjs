@@ -38,6 +38,13 @@ xlsx.writeFile(book, path.join(root, '预览 测试.xlsx'));
 // Supply a sample VBA project to exercise a workbook containing real macros.
 if (process.env.QUICKSTART_TEST_VBA_PROJECT) book.vbaraw = fs.readFileSync(process.env.QUICKSTART_TEST_VBA_PROJECT);
 xlsx.writeFile(book, path.join(root, '预览 测试.xlsm'));
+const resized = xlsx.utils.book_new();
+const resizedRows = Array.from({ length: 40 }, (_, row) =>
+  Array.from({ length: 8 }, (_, col) => row === 0 ? `列 ${col + 1}` : `R${row + 1}C${col + 1}`));
+const resizedSheet = xlsx.utils.aoa_to_sheet(resizedRows);
+resizedSheet['!cols'] = Array.from({ length: 8 }, (_, col) => ({ wch: col === 2 ? 24 : 16 }));
+xlsx.utils.book_append_sheet(resized, resizedSheet, '缩放测试');
+xlsx.writeFile(resized, path.join(root, '缩放 测试.xlsx'));
 const large = xlsx.utils.book_new();
 const rows = Array.from({length: 10000}, (_, i) => [`第 ${i + 1} 行`, i, i * 1.5]);
 xlsx.utils.book_append_sheet(large, xlsx.utils.aoa_to_sheet(rows), '一万行');

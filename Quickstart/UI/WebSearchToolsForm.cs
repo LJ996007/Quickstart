@@ -19,8 +19,7 @@ internal sealed class WebSearchToolsForm : Form
         StartPosition = FormStartPosition.CenterParent;
         Font = new Font("Segoe UI", 9.5f);
         Padding = new Padding(12);
-        BackColor = Color.FromArgb(248, 249, 251);
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyDialog(this);
 
         var hint = new Label
         {
@@ -112,7 +111,7 @@ internal sealed class WebSearchToolsForm : Form
             FlowDirection = FlowDirection.LeftToRight,
             Dock = DockStyle.Left,
             Margin = new Padding(0),
-            BackColor = Color.FromArgb(248, 249, 251)
+            BackColor = UiTheme.Card
         };
         leftButtons.Controls.Add(addButton);
         leftButtons.Controls.Add(deleteButton);
@@ -125,7 +124,7 @@ internal sealed class WebSearchToolsForm : Form
             FlowDirection = FlowDirection.RightToLeft,
             Dock = DockStyle.Right,
             Margin = new Padding(0),
-            BackColor = Color.FromArgb(248, 249, 251)
+            BackColor = UiTheme.Card
         };
         rightButtons.Controls.Add(saveButton);
         rightButtons.Controls.Add(cancelButton);
@@ -133,13 +132,13 @@ internal sealed class WebSearchToolsForm : Form
         var buttonRow = new Panel
         {
             Dock = DockStyle.Bottom,
-            BackColor = Color.FromArgb(248, 249, 251)
+            BackColor = UiTheme.Card
         };
         var footerSeparator = new Panel
         {
             Dock = DockStyle.Top,
             Height = 1,
-            BackColor = Color.FromArgb(225, 228, 232)
+            BackColor = UiTheme.Border
         };
         buttonRow.Controls.Add(leftButtons);
         buttonRow.Controls.Add(rightButtons);

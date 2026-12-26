@@ -24,7 +24,7 @@ public sealed class AiPromptEditForm : Form
         Padding = UiScaleHelper.ScalePadding(this, new Padding(14));
         ClientSize = new Size(660, 520);
         MinimumSize = SizeFromClientSize(new Size(560, 460));
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyDialog(this);
 
         _nameBox = new TextBox
         {
@@ -72,7 +72,7 @@ public sealed class AiPromptEditForm : Form
             Text = "Prompt 配置",
             AutoSize = true,
             Font = new Font("Microsoft YaHei UI", 13f, FontStyle.Bold),
-            ForeColor = Color.FromArgb(35, 35, 35),
+            ForeColor = UiTheme.TextPrimary,
             Margin = new Padding(0, 0, 0, UiScaleHelper.Scale(this, 12))
         }, 0, 0);
         root.Controls.Add(CreateField("名称", _nameBox), 0, 1);
@@ -83,7 +83,7 @@ public sealed class AiPromptEditForm : Form
         {
             Text = "运行时会把 {文本} 替换成选中的文本或文件内容。\r\n“发送到网页”会复制并打开网页、自动粘贴到输入框（由你回车发送）。",
             AutoSize = true,
-            ForeColor = Color.Gray,
+            ForeColor = UiTheme.TextSecondary,
             Margin = new Padding(0, UiScaleHelper.Scale(this, 6), 0, 0)
         };
         root.Controls.Add(hint, 0, 4);
@@ -143,7 +143,7 @@ public sealed class AiPromptEditForm : Form
         {
             Text = labelText,
             AutoSize = true,
-            ForeColor = Color.FromArgb(72, 72, 72),
+            ForeColor = UiTheme.TextSecondary,
             Margin = new Padding(0, 0, 0, 5)
         };
 

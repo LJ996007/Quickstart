@@ -123,10 +123,17 @@ static class FileSearchNavigationChecks
                 Console.WriteLine($"  {control.GetType().Name} [{control.AccessibleName ?? control.Text}]: bounds={control.Bounds}; preferred={control.PreferredSize}; dpi={control.DeviceDpi}; margin={control.Margin}");
         }
     }
+    [DllImport("dwmapi.dll")]
+    static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int value, int size);
+
+    static bool Rounded(Form form) =>
+        form.Region is { } clip ? !clip.IsVisible(0, 0) && clip.IsVisible(form.Width / 2, form.Height / 2)
+        : DwmGetWindowAttribute(form.Handle, 33, out var preference, sizeof(int)) == 0 && preference == 2;
+
     static void CheckGeometry(FileSearchPopup popup, string context)
     {
         var rows = new Control[] { Field<TableLayoutPanel>(popup, "_header"), Field<TableLayoutPanel>(popup, "_top"),
-            Field<TableLayoutPanel>(popup, "_navigation"), Field<SplitContainer>(popup, "_split"), Field<TableLayoutPanel>(popup, "_footer") };
+            Field<TableLayoutPanel>(popup, "_navigation"), Field<ListView>(popup, "_results"), Field<TableLayoutPanel>(popup, "_footer") };
         var rectangles = rows.Select(control => InForm(popup, control)).ToArray();
         for (var i = 0; i < rows.Length; i++)
         {
@@ -137,17 +144,18 @@ static class FileSearchNavigationChecks
                 $"{context}: row {i} has misaligned left/right edges: {bounds}, header={rectangles[0]}");
             if (i > 0) Check(rectangles[i - 1].Bottom <= bounds.Top, $"{context}: rows {i - 1} and {i} overlap");
         }
-        var targetHeight = (int)Math.Round(36 * popup.DeviceDpi / 96d);
         var controls = new Control[] { Field<TextBox>(popup, "_query").Parent!, Field<ComboBox>(popup, "_filter"),
             Field<ComboBox>(popup, "_sort"), Field<CheckBox>(popup, "_previewEnabled"), Field<TextBox>(popup, "_location").Parent!,
             Field<Button>(popup, "_back"), Field<Button>(popup, "_up"), Field<Button>(popup, "_returnToSearch"),
             Field<Button>(popup, "_previous"), Field<Button>(popup, "_next"), Field<Button>(popup, "_external"),
-            Field<Button>(popup, "_maximize"), Field<Button>(popup, "_close") };
+            Field<Button>(popup, "_pin"), Field<Button>(popup, "_maximize"), Field<Button>(popup, "_close") };
         foreach (var control in controls)
         {
             var label = $"{control.GetType().Name} [{control.AccessibleName ?? control.Text}]";
+            var logicalHeight = control.Parent == rows[0] ? 27 : 36;
+            var targetHeight = (int)Math.Round(logicalHeight * popup.DeviceDpi / 96d);
             Check(Math.Abs(control.Height - targetHeight) <= 2,
-                $"{context}: {label} height={control.Height}; expected 36 logical pixels ({targetHeight})");
+                $"{context}: {label} height={control.Height}; expected {logicalHeight} logical pixels ({targetHeight})");
             Check(control.Parent!.ClientRectangle.Contains(control.Bounds),
                 $"{context}: {label} clips its parent: {control.Bounds}, parent={control.Parent.ClientRectangle}");
         }
@@ -164,9 +172,8 @@ static class FileSearchNavigationChecks
             Check(Math.Abs(textBox.Top - (textBox.Parent.Height - textBox.Height) / 2d) <= 1,
                 $"{context}: text input is not vertically centered: {textBox.Bounds}, parent={textBox.Parent.ClientRectangle}");
         }
-        var split = Field<SplitContainer>(popup, "_split");
-        Check(split.Panel2Collapsed == (split.Width < (int)Math.Round(840 * popup.DeviceDpi / 96d)),
-            $"{context}: preview does not adapt to the available width");
+        Check(Field<OfficePreviewPane>(popup, "_preview").FindForm() == popup,
+            $"{context}: the search window must host its embedded split-pane preview");
         var icons = Field<ImageList>(popup, "_icons");
         foreach (var item in Field<ListView>(popup, "_results").Items.Cast<ListViewItem>())
             Check(icons.Images.ContainsKey(item.ImageKey),
@@ -177,6 +184,13 @@ static class FileSearchNavigationChecks
         SeedSearch(popup, root, empty);
         await CallAsync(popup, "BrowseFolderAsync", root);
         var nativeDpi = (int)GetDpiForWindow(popup.Handle);
+        var viewer = (Form)Call(popup, "EnsureStandalonePreview")!;
+        Check(Rounded(popup) && Rounded(viewer), "Search and preview must both use rounded windows");
+        Check(popup.BackColor == viewer.BackColor && popup.ForeColor == viewer.ForeColor,
+            "Search and preview must share the same surface and text colors");
+        var title = Field<Label>(popup, "_title");
+        Check(title.Font.Equals(Field<Label>(Field<OfficePreviewPane>(popup, "_preview"), "_title").Font),
+            "Search and preview titles have different fonts");
         var preview = Field<CheckBox>(popup, "_previewEnabled");
         var filter = Field<ComboBox>(popup, "_filter");
         var sort = Field<ComboBox>(popup, "_sort");
@@ -189,7 +203,16 @@ static class FileSearchNavigationChecks
             Check((sort.SelectedIndex, sort.Text) == expectedSort,
                 $"{context}: sort selection changed from {expectedSort} to ({sort.SelectedIndex}, {sort.Text})");
         }
-        // Geometry does not need a document renderer; keep the split visible without starting WebView.
+        foreach (var box in new[] { filter, sort })
+        {
+            box.Focus();
+            box.DroppedDown = true;
+            await Task.Delay(60);
+            Check(box.DroppedDown && box.Items.Count > 0, "Styled search selector did not open");
+            box.DroppedDown = false;
+            CheckComboSelection("Closing native drop-down");
+        }
+        // Test the preview toggle and list geometry without starting WebView.
         Set(popup, "_detectingDialog", true);
         preview.Checked = true;
         try
@@ -198,7 +221,6 @@ static class FileSearchNavigationChecks
             {
                 popup.ClientSize = new Size((int)Math.Round(logicalWidth * popup.DeviceDpi / 96d), (int)Math.Round(720 * popup.DeviceDpi / 96d));
                 popup.PerformLayout();
-                Call(popup, "UpdatePreviewLayout");
                 try { CheckGeometry(popup, $"{logicalWidth} logical px at {popup.DeviceDpi} DPI"); }
                 catch
                 {
@@ -214,7 +236,6 @@ static class FileSearchNavigationChecks
                 ChangeDpi(popup, dpi);
                 popup.ClientSize = new Size((int)Math.Round(900 * popup.DeviceDpi / 96d), (int)Math.Round(720 * popup.DeviceDpi / 96d));
                 popup.PerformLayout();
-                Call(popup, "UpdatePreviewLayout");
                 CheckGeometry(popup, $"Synthetic {dpi} DPI transition (actual control DPI {popup.DeviceDpi})");
                 CheckComboSelection($"Synthetic {dpi} DPI transition");
             }
@@ -222,7 +243,6 @@ static class FileSearchNavigationChecks
             {
                 popup.ClientSize = new Size((int)Math.Round(logicalWidth * popup.DeviceDpi / 96d), (int)Math.Round(720 * popup.DeviceDpi / 96d));
                 popup.PerformLayout();
-                Call(popup, "UpdatePreviewLayout");
                 await Task.Delay(100);
                 popup.Refresh();
                 await Task.Yield();
@@ -234,14 +254,10 @@ static class FileSearchNavigationChecks
                 bitmap.Save(Path.GetFullPath($"artifacts/debug/checks/file-search-navigation/folder-browser-{logicalWidth}.png"));
             }
             popup.ClientSize = new Size((int)Math.Round(900 * popup.DeviceDpi / 96d), (int)Math.Round(720 * popup.DeviceDpi / 96d));
-            Call(popup, "UpdatePreviewLayout");
             await CallAsync(popup, "ReturnToSearchAsync");
-            var split = Field<SplitContainer>(popup, "_split");
-            split.SplitterDistance = split.Panel1MinSize;
-            Call(popup, "UpdatePreviewLayout");
             var list = Field<ListView>(popup, "_results");
             Check(list.Columns[0].Width >= (int)Math.Round(100 * popup.DeviceDpi / 96d),
-                $"Filename column is too narrow at the minimum preview split: {list.Columns[0].Width}px at {popup.DeviceDpi} DPI");
+                $"Filename column is too narrow in the search window: {list.Columns[0].Width}px at {popup.DeviceDpi} DPI");
         }
         finally
         {
@@ -259,7 +275,7 @@ static class FileSearchNavigationChecks
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
         Check(area.Contains(popup.Bounds), $"ShowSearch extends outside the work area: popup={popup.Bounds}, area={area}");
         Check(popup.MinimumSize.Width <= area.Width && popup.MinimumSize.Height <= area.Height, "Minimum size exceeds the current work area");
-        Console.WriteLine("PASS geometry: aligned rows, uniform controls, no overlap, centered fields, adaptive preview, 100–250% DPI and work-area fit.");
+        Console.WriteLine("PASS geometry: aligned rows, uniform controls, no overlap, centered fields, independent preview, 100–250% DPI and work-area fit.");
     }
     static async Task Checks(FileSearchPopup popup, string root, string child, string empty, string textFile, string pagingRoot)
     {

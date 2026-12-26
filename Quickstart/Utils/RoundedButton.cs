@@ -27,19 +27,19 @@ public sealed class RoundedButton : Button
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal int CornerRadius { get; set; } = 4;
+    internal int CornerRadius { get; set; } = FormStyler.ControlCornerRadius;
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal Color NormalBackColor { get; set; } = Color.FromArgb(249, 249, 249);
+    internal Color NormalBackColor { get; set; } = UiTheme.Card;
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal Color HoverBackColor { get; set; } = Color.FromArgb(238, 238, 238);
+    internal Color HoverBackColor { get; set; } = UiTheme.ButtonHoverFill;
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal Color PressedBackColor { get; set; } = Color.FromArgb(229, 229, 229);
+    internal Color PressedBackColor { get; set; } = UiTheme.ButtonPressedFill;
 
     [Browsable(false)]
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -176,21 +176,9 @@ public sealed class RoundedButton : Button
     private GraphicsPath CreateRoundedPath(Rectangle rect)
     {
         int radius = Math.Min(UiScaleHelper.Scale(this, CornerRadius), Math.Min(rect.Width, rect.Height) / 2);
-        int diameter = radius * 2;
+        if (radius > 0) return FormStyler.CreateRoundedPath(rect, radius);
         var path = new GraphicsPath();
-
-        if (diameter <= 0)
-        {
-            path.AddRectangle(rect);
-            path.CloseFigure();
-            return path;
-        }
-
-        path.AddArc(rect.X, rect.Y, diameter, diameter, 180, 90);
-        path.AddArc(rect.Right - diameter, rect.Y, diameter, diameter, 270, 90);
-        path.AddArc(rect.Right - diameter, rect.Bottom - diameter, diameter, diameter, 0, 90);
-        path.AddArc(rect.X, rect.Bottom - diameter, diameter, diameter, 90, 90);
-        path.CloseFigure();
+        path.AddRectangle(rect);
         return path;
     }
 

@@ -34,7 +34,6 @@ static class RadialFolderBrowserChecks
     static void WaitFor(Func<bool> condition, string message)
     {
         var timeout = Stopwatch.StartNew();
-        // 读系统剪贴板有时会短暂失败，第一次读到预期结果就结束等待。
         while (timeout.Elapsed < TimeSpan.FromSeconds(5))
         {
             if (condition()) return;
@@ -51,7 +50,6 @@ static class RadialFolderBrowserChecks
         Application.ThreadException += (_, e) => { Console.Error.WriteLine(e.Exception); Environment.Exit(1); };
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
-        // Exercise async directory reads on a running WinForms UI context, as in the tray process.
         var result = 0;
         void Start(object? sender, EventArgs args)
         {
@@ -76,7 +74,6 @@ static class RadialFolderBrowserChecks
         Directory.CreateDirectory(contract);
         CheckRecentParent(contract, configRoot);
         File.WriteAllText(Path.Combine(root, "计划.txt"), "");
-        // The preview starts reading on the first click, so its DOCX fixture must be readable.
         using (var docx = ZipFile.Open(Path.Combine(root, "报告.docx"), ZipArchiveMode.Create))
         {
             void AddPart(string name, string xml)
@@ -96,6 +93,7 @@ static class RadialFolderBrowserChecks
         }
         foreach (var document in new[] { "清单.xlsx", "演示.pptx", "采购文件.pdf" })
             File.WriteAllText(Path.Combine(root, document), "");
+        File.WriteAllText(Path.Combine(root, "说明.md"), "# 预览说明");
         File.WriteAllText(Path.Combine(year, "合同.txt"), "");
         File.WriteAllText(Path.Combine(contract, "合同.txt"), "");
         Directory.CreateDirectory(Path.Combine(root, "空目录"));
@@ -128,38 +126,37 @@ static class RadialFolderBrowserChecks
         var wheelItems = Field<IEnumerable>(wheel, "_items").Cast<object>().ToArray();
         var slot = wheelItems[scroll];
         var row = (RectangleF)slot.GetType().GetProperty("TargetBounds")!.GetValue(slot)!;
-        var arrow = (RectangleF)Call(wheel, "FolderArrowBounds", row)!;
-        Check(arrow.Width >= row.Width / 3 && arrow.Width < row.Width / 2 && Math.Abs(row.Right - arrow.Right) < .1f,
-            "The right-hand folder action must use about a third of the row without taking over the name");
-        var point = new Point((int)Math.Ceiling(arrow.Left) + 4, (int)(arrow.Top + arrow.Height / 2));
-        Check(row.Right - point.X > 30f * wheel.DeviceDpi / 96f, "The test click must lie outside the old arrow region");
+        var ext = (RectangleF)Call(wheel, "ExternalActionBounds", row)!;
+        Check(ext.Width > 0 && ext.Width < row.Width / 3 && ext.Right <= row.Right,
+            "The right-hand external-open button must sit cleanly on the right edge without taking over the name");
+        // Click main folder row -> opens single-window folder browser.
+        var point = new Point((int)(row.Left + row.Width * 0.45f), (int)(row.Top + row.Height / 2));
         Call(wheel, "RenderLayered", false);
         var wheelFrame = Field<Bitmap>(wheel, "_layerBmp");
-        var textStart = point.X;
-        var textEnd = (int)(row.Right - 36f * wheel.DeviceDpi / 96f);
-        Check(Enumerable.Range(textStart, textEnd - textStart).Any(x =>
+        var textStart = (int)(row.Left + 36f * wheel.DeviceDpi / 96f);
+        var textEnd = (int)(ext.Left - 4f * wheel.DeviceDpi / 96f);
+        Check(Enumerable.Range(textStart, Math.Max(1, textEnd - textStart)).Any(x =>
             Enumerable.Range((int)row.Top + 5, (int)(row.Height * .43f)).Any(y =>
             {
                 var pixel = wheelFrame.GetPixel(x, y);
                 return pixel.A > 240 && pixel.R < 150 && pixel.G < 150 && pixel.B < 150;
-            })), "The widened hit area must still render the folder name");
+            })), "The folder row must render the folder name cleanly");
         Call(wheel, "OnInteractiveMouseDown", null, new MouseEventArgs(MouseButtons.Left, 1, point.X, point.Y, 0));
 
         var browser = Field<Form>(wheel, "_folderBrowser");
         Check(!wheel.Visible && browser.Visible && screen.WorkingArea.Contains(browser.Bounds),
-            $"Arrow must replace the wheel at the bottom-right edge: wheel={wheel.Visible}, browser={browser.Visible}, bounds={browser.Bounds}, work={screen.WorkingArea}");
+            $"Clicking folder must replace the wheel at the bottom-right edge: wheel={wheel.Visible}, browser={browser.Visible}, bounds={browser.Bounds}, work={screen.WorkingArea}");
         Check(HasRoundedCorners(browser.Handle), "The folder browser must use rounded window corners");
         if (Environment.GetCommandLineArgs().Contains("--layout-only"))
         {
             var list = Field<ListView>(browser, "_results");
             var dpi = browser.DeviceDpi / 96d;
-            Check(browser.Width >= Math.Min(screen.WorkingArea.Width, (int)(540 * dpi)) &&
+            Check(browser.Width >= Math.Min(screen.WorkingArea.Width, (int)(400 * dpi)) &&
                 list.Columns[0].Width > list.ClientSize.Width / 2 && list.ShowItemToolTips,
                 "Folder layout must prioritize names and size to its display");
             Console.WriteLine($"PASS folder layout on {screen.WorkingArea.Size} at {browser.DeviceDpi} DPI: {browser.Bounds}");
             return;
         }
-        // Keep the fixture open if another app takes foreground while these synthetic inputs run.
         var dismiss = browser.GetType().GetMethod("OnBrowserDeactivate", Flags)!;
         browser.Deactivate -= (EventHandler)dismiss.CreateDelegate(typeof(EventHandler), browser);
         var results = Field<ListView>(browser, "_results");
@@ -183,11 +180,11 @@ static class RadialFolderBrowserChecks
             "Dragging did not move the browser or release pointer capture");
         Check(search.ClientRectangle.Contains(scope.Bounds) && search.ClientRectangle.Contains(query.Parent!.Bounds)
             && query.Parent.ClientRectangle.Contains(query.Bounds), "The search row clips its text field or scope toggle");
-        WaitFor(() => Field<FileSearchPage?>(browser, "_page")?.Total == 7, "Root contents did not load");
+        WaitFor(() => Field<FileSearchPage?>(browser, "_page")?.Total == 8, "Root contents did not load");
         Check(results.Items[0].Text == "报告.docx", "Unused entries must be sorted by modification date");
         var icons = Field<ImageList>(browser, "_icons");
         var visibleIconKeys = results.Items.Cast<ListViewItem>().Select(item => item.ImageKey).ToHashSet();
-        Check(visibleIconKeys.SetEquals(["folder", "file.txt", "file.docx", "file.xlsx", "file.pptx", "file.pdf"])
+        Check(visibleIconKeys.SetEquals(["folder", "file.txt", "file.docx", "file.xlsx", "file.pptx", "file.pdf", "file.md"])
             && visibleIconKeys.All(icons.Images.ContainsKey), "Files must display icons keyed by extension");
         icons.ImageSize = new Size(16, 16);
         Call(browser, "RefreshDisplay");
@@ -204,7 +201,6 @@ static class RadialFolderBrowserChecks
             "Right-clicking a row must select it before the menu opens");
         Call(browser, "OnMenuOpening", new System.ComponentModel.CancelEventArgs());
         Check(menu.Items[2].Text == "复制文件（Ctrl+C）", "The copy command must name the selected file");
-        // 工作站锁屏等情况下系统剪贴板不可用，只校验菜单与选择状态。
         if (ClipboardAvailable())
         {
             Call(browser, "CopySelectedFile");
@@ -226,7 +222,7 @@ static class RadialFolderBrowserChecks
         results.SelectedItems.Clear();
         folderRowTest.Selected = true;
         Call(browser, "OnMenuOpening", new System.ComponentModel.CancelEventArgs());
-        Check(menu.Items[0].Text == "进入文件夹（Enter）" && menu.Items[2].Text == "复制文件夹（Ctrl+C）",
+        Check(menu.Items[0].Text == "外部文件管理器打开" && menu.Items[2].Text == "复制文件夹（Ctrl+C）",
             "The menu must switch to folder wording for a directory row");
         using (var bitmap = new Bitmap(browser.Width, browser.Height))
         {
@@ -234,18 +230,21 @@ static class RadialFolderBrowserChecks
             bitmap.Save(Path.Combine(scratch, "directory-file-icons.png"));
         }
 
-        // 单击文件 = 内置预览，双击 = 默认程序打开，Ctrl+单击 = 定位所在文件夹。
+        // 默认单击预览/进目录、双击外部程序打开、点 ↗ 外部打开文件夹、Ctrl+单击定位所在位置。
         var resolveClick = browser.GetType().GetMethod("ResolveClick",
             BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)!;
-        string Decision(bool isFolder, bool arrow, bool reveal, bool open) =>
-            resolveClick.Invoke(null, [isFolder, arrow, reveal, open])!.ToString()!;
+        string Decision(bool isFolder, bool externalBtn, bool reveal, bool open) =>
+            resolveClick.Invoke(null, [isFolder, externalBtn, reveal, open])!.ToString()!;
         Check(Decision(false, false, false, false) == "Preview", "Single click must preview a file");
         Check(Decision(false, false, false, true) == "OpenFile", "Double click must open with the default program");
         Check(Decision(false, false, true, false) == "Reveal" && Decision(true, true, true, false) == "Reveal",
             "Ctrl+click must reveal the containing folder, files and folders alike");
-        Check(Decision(true, true, false, false) == "EnterFolder" && Decision(true, false, false, true) == "OpenFolder",
-            "Folder clicks must still enter or open the folder");
-        var compactBounds = browser.Bounds;
+        Check(Decision(true, false, false, false) == "EnterFolder" && Decision(true, true, false, false) == "OpenFolder"
+            && Decision(true, false, false, true) == "OpenFolder",
+            "Folder clicks must enter by default and open externally via button or double-click");
+
+        // 方案 A：单击文件在单窗右侧展开内嵌分栏预览。
+        var compactWidth = browser.Width;
         var nameCell = reportRow.SubItems[0].Bounds;
         results.SelectedItems.Clear();
         reportRow.Selected = true;
@@ -254,32 +253,28 @@ static class RadialFolderBrowserChecks
         results.Focus();
         Call(browser, "OnResultClick", null, new MouseEventArgs(MouseButtons.Left, 1,
             nameCell.Left + 4, nameCell.Top + nameCell.Height / 2, 0));
-        var side = Field<Quickstart.UI.OfficePreviewPane>(browser, "_preview");
-        var previewPopup = Field<Form>(browser, "_previewPopup");
-        Check(browser.Visible && results.Focused && previewPopup.Visible && side.FindForm() == previewPopup
-            && previewPopup != browser && previewPopup.Owner == null && browser.Bounds == compactBounds
-            && Field<string>(side, "_path") == Path.Combine(root, "报告.docx") && screen.WorkingArea.Contains(previewPopup.Bounds),
-            "A click must open an independent preview without resizing or deactivating the directory");
-        previewPopup.Activate();
-        Application.DoEvents();
-        Check(browser.Visible && previewPopup.Visible && GetActiveWindow() == previewPopup.Handle,
-            "Activating the preview dismissed the directory");
-        browser.Activate();
-        results.Focus();
-        Application.DoEvents();
-        Check(browser.Visible && previewPopup.Visible && results.Focused, "Returning to the list dismissed the preview");
-        var reader = Field<Task>(side, "_previewTask");
+        var embeddedPane = Field<Quickstart.UI.OfficePreviewPane>(browser, "_preview");
+        Check(browser.Visible && embeddedPane.Visible && embeddedPane.FindForm() == browser
+            && browser.Width > compactWidth && Field<string>(embeddedPane, "_path") == Path.Combine(root, "报告.docx")
+            && screen.WorkingArea.Contains(browser.Bounds),
+            "Single click must expand the embedded split-pane preview inside the same window");
+
+        // 窗内 Alt+Down 直接切换到下一个可预览文件，无需返回。
+        Call(browser, "ProcessCmdKey", new Message(), Keys.Alt | Keys.Down);
+        Check(results.SelectedItems.Count == 1 && results.SelectedItems[0].Text != "报告.docx"
+            && Field<string>(embeddedPane, "_path") == ((FileSearchResult)results.SelectedItems[0].Tag!).FullPath,
+            "Alt+Down must step directly to the next previewable file inside the split-pane");
+
+        // 切回 报告.docx 测试空格拆出独立预览窗 + Esc 返回恢复目录。
+        Call(browser, "ProcessCmdKey", new Message(), Keys.Alt | Keys.Up);
+        Check(results.SelectedItems[0].Text == "报告.docx", "Alt+Up did not step back to 报告.docx");
         Call(browser, "ProcessCmdKey", new Message(), Keys.Space);
-        WaitFor(() => Field<Form?>(browser, "_previewPopup") is { Visible: true }, "Space did not enlarge the preview");
+        WaitFor(() => Field<Form?>(browser, "_previewPopup") is { Visible: true }, "Space did not open detached standalone preview");
+        var previewPopup = Field<Form>(browser, "_previewPopup");
         var pane = Field<Quickstart.UI.OfficePreviewPane>(previewPopup, "_pane");
-        Check(side == pane && ReferenceEquals(reader, Field<Task>(pane, "_previewTask")), "Space restarted the preview");
         Check(!browser.Visible && previewPopup.ShowInTaskbar && !previewPopup.TopMost,
-            "The preview must replace the directory with a regular taskbar window");
+            "The detached preview must replace the directory with a regular taskbar window");
         Check(screen.WorkingArea.Contains(previewPopup.Bounds), "The preview window left the working area");
-        var previewMinWidth = (int)(760 * previewPopup.DeviceDpi / 96d);
-        Check(previewPopup.Width >= Math.Min(previewMinWidth, screen.WorkingArea.Width - 16)
-            && previewPopup.Height >= (int)(600 * previewPopup.DeviceDpi / 96d),
-            $"The preview window is too small to read: {previewPopup.Size}");
         WaitFor(() => (string?)pane.GetType().GetField("_path", Flags)!.GetValue(pane)
                 == Path.Combine(root, "报告.docx"),
             "The preview window did not receive the clicked file");
@@ -291,41 +286,24 @@ static class RadialFolderBrowserChecks
 
         var pin = Field<Button>(pane, "_pin");
         Check(pin.Visible, "The preview window must offer a pin-to-front button");
-        using (var other = new Form())
-        {
-            other.Show();
-            other.Activate();
-            SetActiveWindow(other.Handle);
-            WaitFor(() => GetActiveWindow() == other.Handle, "Another window could not take focus");
-            Check(previewPopup.Visible && !browser.Visible && Field<string>(pane, "_path") == Path.Combine(root, "报告.docx"),
-                "Unpinned preview lost its file when another window took focus");
-        }
         pin.PerformClick();
         Check(pane.Pinned && previewPopup.TopMost, "Pin must change the window z-order");
         pin.PerformClick();
         Check(!previewPopup.TopMost && previewPopup.Visible, "Unpin must restore normal z-order");
-        var back = Field<Button>(pane, "_back");
-        back.PerformClick();
-        Check(!previewPopup.Visible && browser.Visible && browser.TopMost && reportRow.Selected && browser.Bounds == compactBounds,
-            "Back must restore the selected file and original directory bounds");
 
-        var click = new MouseEventArgs(MouseButtons.Left, 1, nameCell.Left + 4, nameCell.Top + nameCell.Height / 2, 0);
-        Call(browser, "OnResultClick", results, click);
-        var maximize = Field<Button>(side, "_maximize");
-        maximize.PerformClick();
-        WaitFor(() => previewPopup.Visible && !browser.Visible && previewPopup.WindowState == FormWindowState.Maximized,
-            "Maximize did not show the preview on its own");
-        maximize.PerformClick();
-        Check(previewPopup.WindowState == FormWindowState.Normal, "Preview did not restore to normal size");
-        Call(browser, "ShowFolder", year, "另一目录", browser.Bounds);
-        WaitFor(() => browser.Visible && results.Items.Count == 2, "Could not browse another folder");
-        Check(previewPopup.Visible, "Opening another folder closed the background preview");
-        back.PerformClick();
-        WaitFor(() => browser.Visible && !previewPopup.Visible && results.SelectedItems.Count == 1 &&
-            results.SelectedItems[0].Text == "报告.docx" && Field<string>(browser, "_folder") == root,
-            "Back restored the wrong directory or selection after the browser was reused");
+        // 独立预览按 Esc 自动返回目录窗（不再丢回桌面）。
+        Call(previewPopup, "ProcessCmdKey", new Message(), Keys.Escape);
+        WaitFor(() => !previewPopup.Visible && browser.Visible && results.SelectedItems.Count == 1 && results.SelectedItems[0].Text == "报告.docx",
+            "Escape from standalone preview must restore the directory window and selection");
+        Check(embeddedPane.Visible && browser.Width > compactWidth,
+            "Returning from standalone preview should preserve the split-pane preview state");
 
-        // 不支持预览的类型不弹窗，只在底部状态栏说明。
+        // 在单窗分栏预览中按一次 Esc 收起预览、保持目录窗打开。
+        Call(browser, "ProcessCmdKey", new Message(), Keys.Escape);
+        Check(browser.Visible && !Field<bool>(browser, "_previewExpanded") && browser.Width <= compactWidth + 2,
+            "First Escape must collapse the embedded preview without dismissing the directory");
+
+        // 不支持预览的类型不展开预览，只在底部状态栏说明。
         var txtRow = results.Items.Cast<ListViewItem>().Single(item => item.Text == "计划.txt");
         var txtCell = txtRow.SubItems[0].Bounds;
         results.SelectedItems.Clear();
@@ -333,21 +311,16 @@ static class RadialFolderBrowserChecks
         Call(browser, "OnResultClick", null, new MouseEventArgs(MouseButtons.Left, 1,
             txtCell.Left + 4, txtCell.Top + txtCell.Height / 2, 0));
         WaitFor(() => status.Text.Contains("暂不支持预览"), "An unsupported file must explain itself instead of previewing");
-        Check(!previewPopup.Visible, "An unsupported file must not pop up the preview window");
+        Check(!Field<bool>(browser, "_previewExpanded"), "An unsupported file must not expand the preview pane");
         Check(browser.Visible, "An unsupported file must leave the directory open");
+
+        // 单击子文件夹直接进入目录。
         var child = results.Items.Cast<ListViewItem>().Single(item => item.Text == "2026");
-        var arrowCell = child.SubItems[2].Bounds;
-        Check(arrowCell.Width >= 60, "The expanded folder action must span the right-hand hit area");
-        var arrowPoint = new Point(arrowCell.Left + 4, arrowCell.Top + arrowCell.Height / 2);
-        var hit = results.HitTest(arrowPoint);
-        Check(hit.Item == child && hit.SubItem == child.SubItems[2],
-            $"The folder arrow is not reachable: cell={arrowCell}, client={results.ClientSize}, hit={hit.Item?.Text}/{hit.SubItem?.Text}");
+        var childCell = child.SubItems[0].Bounds;
         Call(browser, "OnResultClick", null, new MouseEventArgs(MouseButtons.Left, 1,
-            arrowPoint.X, arrowPoint.Y, 0));
+            childCell.Left + 4, childCell.Top + childCell.Height / 2, 0));
         WaitFor(() => Field<FileSearchPage?>(browser, "_page")?.Total == 2 && Field<string>(browser, "_folder") == year,
-            "The child-folder arrow did not enter that folder");
-        Check(!Field<Form?>(browser, "_previewPopup")!.Visible,
-            "Entering another folder must close the unpinned preview");
+            "Clicking a child folder did not enter that folder");
         Call(browser, "EnterFolder", contract);
         WaitFor(() => Field<FileSearchPage?>(browser, "_page")?.Total == 1 &&
             results.Items.Count == 1 && results.Items[0]?.Text == "合同.txt",
@@ -356,7 +329,7 @@ static class RadialFolderBrowserChecks
         WaitFor(() => Field<string>(browser, "_folder") == year && Field<FileSearchPage?>(browser, "_page")?.Total == 2,
             "Back lost the previous folder view");
         Call(browser, "GoBack");
-        WaitFor(() => Field<string>(browser, "_folder") == root && Field<FileSearchPage?>(browser, "_page")?.Total == 7,
+        WaitFor(() => Field<string>(browser, "_folder") == root && Field<FileSearchPage?>(browser, "_page")?.Total == 8,
             "Back lost the root folder view");
         Check(Field<FileSearchPage>(browser, "_page").Items[0].Name == "2026",
             "The most recently visited directory must move above newer unvisited files");
@@ -383,12 +356,11 @@ static class RadialFolderBrowserChecks
         Call(browser, "GoBack");
         Check(wheel.Visible && !browser.Visible && Field<int>(wheel, "_scrollIndex") == scroll, "Back did not restore the wheel scroll position");
         Call(wheel, "HidePanels");
-        Console.WriteLine("PASS file-type icons, drag grip, edge placement, three levels, scroll restoration, relative paths, search scope, right-click copy and click-to-preview");
+        Console.WriteLine("PASS split-pane preview, step prev/next, standalone Esc return, click-to-preview, folder browse, icons, search scope and right-click copy");
     }
 
     static bool HasRoundedCorners(IntPtr handle)
     {
-        // Win11 由 DWM 圆角，旧系统回退到 FormStyler 设置的圆角 Region。
         if (DwmGetWindowAttribute(handle, 33, out var preference, sizeof(int)) == 0 && preference == 2)
             return true;
         return false;

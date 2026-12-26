@@ -103,30 +103,28 @@ static class FileSearchRedrawChecks
         var list = Field<ListView>(popup, "_results");
         var selection = ((FileSearchResult)list.SelectedItems[0].Tag!).FullPath;
         Field<CheckBox>(popup, "_previewEnabled").Checked = true;
-        var split = Field<SplitContainer>(popup, "_split");
-        Check(!split.Panel2Collapsed, "Fixture preview is collapsed");
         foreach (var folderView in new[] { false, true })
         {
             typeof(FileSearchPopup).GetField("_folder", Private)!.SetValue(popup, folderView ? Root : null);
             Call(popup, "ResizeColumns");
-            foreach (var width in new[] { 530, 720, 490, 620 })
+            foreach (var width in new[] { 900, 1180, 720, 840 })
             {
-                split.SplitterDistance = Math.Clamp(popup.LogicalToDeviceUnits(width), split.Panel1MinSize, split.Width - split.Panel2MinSize - split.SplitterWidth);
+                popup.Width = popup.LogicalToDeviceUnits(width);
                 await Task.Delay(25);
                 var before = list.TopItem!.Index;
                 SendMessage(list.Handle, 0x115, (IntPtr)3, IntPtr.Zero); // WM_VSCROLL / SB_PAGEDOWN
                 SendMessage(list.Handle, 0x115, (IntPtr)8, IntPtr.Zero); // SB_ENDSCROLL
                 await Task.Delay(25);
                 Check(list.TopItem!.Index > before, "Scrollbar did not move");
-                CheckVisibleRows(popup, $"{(folderView ? "folder" : "search")}-split-{width}-scrolled");
+                CheckVisibleRows(popup, $"{(folderView ? "folder" : "search")}-width-{width}-scrolled");
                 SendMessage(list.Handle, 0x115, (IntPtr)6, IntPtr.Zero); // SB_TOP
                 await Task.Delay(25);
-                CheckVisibleRows(popup, $"{(folderView ? "folder" : "search")}-split-{width}-top");
+                CheckVisibleRows(popup, $"{(folderView ? "folder" : "search")}-width-{width}-top");
                 Check(list.Items.Count == entries.Length && ((FileSearchResult)list.SelectedItems[0].Tag!).FullPath == selection,
                     "Dragging/scrolling changed results or selection");
             }
         }
-        Console.WriteLine("PASS cell-only paints, search/folder columns, splitter resizing, native scrollbar movement, visible row text and stable selection.");
+        Console.WriteLine("PASS cell-only paints, search/folder columns, window resizing, native scrollbar movement, visible row text and stable selection.");
     }
 
     [STAThread]
@@ -155,7 +153,7 @@ static class FileSearchRedrawChecks
                     popup.Activate();
                     popup.VisibleChanged += (_, _) => { if (!popup.Visible) host.Close(); };
                     keepOpen = true;
-                    Console.WriteLine("INTERACTIVE: drag the splitter/scrollbar; close the fixture to exit.");
+                    Console.WriteLine("INTERACTIVE: resize the window or drag the scrollbar; close the fixture to exit.");
                 }
             }
             catch (Exception ex) { failure = 1; Console.Error.WriteLine(ex); }

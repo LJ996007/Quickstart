@@ -17,6 +17,7 @@ internal sealed class AiActionSelection
     public string Name { get; init; } = string.Empty;
     public int StepCount { get; init; }
     public string UrlTemplate { get; init; } = string.Empty;
+    public bool IsWebPrompt { get; init; }
 
     public bool IsPrompt => Kind == AiActionKind.Prompt;
     public bool IsSkill => Kind == AiActionKind.Skill;

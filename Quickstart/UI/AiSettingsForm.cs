@@ -26,7 +26,7 @@ public sealed class AiSettingsForm : Form
         Padding = UiScaleHelper.ScalePadding(this, new Padding(14));
         ClientSize = new Size(780, 600);
         MinimumSize = SizeFromClientSize(new Size(700, 540));
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyDialog(this);
 
         _providerList = CreateListBox();
         _promptList = CreateListBox();

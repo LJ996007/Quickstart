@@ -25,7 +25,7 @@ public sealed partial class FileSearchPopup
     private bool _moving;
     private int _metricsDpi;
     private sealed record PreviewReturn(SearchView View, SearchView? Search, SearchView[] History,
-        Point Anchor, bool Dragged, int Session);
+        Point Anchor, bool Dragged, int Session, bool WasExpanded);
     private PreviewReturn? _returnFromPreview;
 
     private bool MiddleExpanded => _folder != null || (!_query.Composing && !string.IsNullOrWhiteSpace(_query.Text));
@@ -98,13 +98,11 @@ public sealed partial class FileSearchPopup
         MinimumSize = Size.Empty;
         _query.ShowFocusedPlaceholder = true;
         _top.BackColor = UiTheme.Card;
-        FormStyler.ApplyRounded(this);
         _debounce.Interval = 35;
         foreach (var surface in new Control[] { _query.Parent!, _top, _layout })
             EnableSearchDrag(surface);
         _toolTip.SetToolTip(_query.Parent!, "拖动搜索窗口");
         _header.Visible = _filter.Visible = _sort.Visible = _previewEnabled.Visible = _external.Visible = false;
-        _split.Panel2Collapsed = true;
         _recentMenu = new RecentFolderMenu();
         _recentMenu.NearEnd += LoadOlderFolders;
         _recentMenu.Closed += (_, e) =>
@@ -129,8 +127,8 @@ public sealed partial class FileSearchPopup
         _recent.Click += async (_, _) => await ShowRecentFoldersAsync();
         Deactivate += (_, _) =>
         {
-            if (!Disposing && !IsDisposed && Visible && !_recentMenu.Visible && !_menu.Visible && !_query.Composing
-                && _sidePreview?.CheckActivation() != true) Hide();
+            if (!Disposing && !IsDisposed && Visible && !_draggingOut && !_recentMenu.Visible && !_menu.Visible && !_query.Composing
+                && !_previewExpanded) Hide();
         };
     }
 
@@ -179,7 +177,6 @@ public sealed partial class FileSearchPopup
         if (_metricsDpi == DeviceDpi) return;
         _metricsDpi = DeviceDpi;
         Padding = new Padding(S(5), S(2), S(5), S(2));
-        _split.Margin = Padding.Empty;
         _recent!.AutoSize = false;
         StyleTextButton(_previous);
         StyleTextButton(_next);
@@ -211,18 +208,22 @@ public sealed partial class FileSearchPopup
         var expanded = MiddleExpanded;
         var dialogVisible = expanded && _dialogTarget != null;
         var footerHeight = expanded ? S(38) : 0;
-        var changeRows = _layout.RowStyles[5].Height != footerHeight || (Visible && (expanded != _split.Visible || dialogVisible != _dialogMode.Visible));
+        var changeRows = _layout.RowStyles[5].Height != footerHeight || (Visible && (expanded != _contentHost.Visible || dialogVisible != _dialogMode.Visible));
         if (changeRows)
         {
             _layout.SuspendLayout();
-            _split.Visible = _footer.Visible = expanded;
+            _contentHost.Visible = _footer.Visible = expanded;
             _dialogMode.Visible = dialogVisible;
             _layout.RowStyles[5].Height = footerHeight;
         }
         var area = Screen.FromPoint(_anchor).WorkingArea;
         var idleWidth = Math.Min(S(760), area.Width);
-        var expandedWidth = Math.Clamp((int)(area.Width * .68), S(900), S(1320));
-        var expandedHeight = Math.Min(Math.Clamp((int)(area.Height * .48), S(340), S(600)), area.Height);
+        var expandedWidth = _previewExpanded
+            ? Math.Clamp((int)(area.Width * .82), S(1040), S(1420))
+            : Math.Clamp((int)(area.Width * .68), S(900), S(1320));
+        var expandedHeight = _previewExpanded
+            ? Math.Min(Math.Clamp((int)(area.Height * .74), S(540), S(860)), area.Height)
+            : Math.Min(Math.Clamp((int)(area.Height * .48), S(340), S(600)), area.Height);
         var width = expanded ? Math.Min(expandedWidth, area.Width) : idleWidth;
         var height = expanded ? expandedHeight : Math.Min(S(42) + Padding.Vertical, area.Height);
         // Reserve expansion space so typing near the bottom never moves the caret.
@@ -233,19 +234,18 @@ public sealed partial class FileSearchPopup
         if (changeRows) _layout.ResumeLayout(true);
     }
 
-    private void CancelPreviewDelay() => _previewDelay.Stop();
-
     private void RememberPreviewSearch() =>
-        _returnFromPreview = new(CaptureView(), _searchView, _history.ToArray(), _anchor, _dragged, _showSession);
+        _returnFromPreview = new(CaptureView(), _searchView, _history.ToArray(), _anchor, _dragged, _showSession, _previewExpanded);
 
     private void ShowStandalonePreview()
     {
-        CancelPreviewDelay();
         if (!Visible || UseDialog || _detectingDialog || _dialogDetectionFailed || Selected is not { IsFolder: false } file) return;
         if (!FilePreviewPopup.CanPreviewFile(file, out var reason)) { _status.Text = reason; return; }
         RememberPreviewSearch();
         var origin = Bounds;
-        EnsureStandalonePreview().ShowFile(file.FullPath, origin);
+        var popup = EnsureStandalonePreview();
+        popup.ShowFile(file.FullPath, origin);
+        UpdatePreviewNavigationState();
         Hide();
     }
 
@@ -253,20 +253,21 @@ public sealed partial class FileSearchPopup
     {
         if (_standalonePreview == null)
         {
-            _standalonePreview = new FilePreviewPopup("返回搜索结果", _compact ? _preview : null);
-            _standalonePreview.BackRequested += () =>
-            {
-                if (_sidePreview?.IsOpen == true) _sidePreview.Close();
-                else RestorePreviewSearch(force: true);
-            };
+            _standalonePreview = new FilePreviewPopup("返回搜索结果");
+            _standalonePreview.BackRequested += () => RestorePreviewSearch(force: true);
+            _standalonePreview.NavigatePreviousRequested += () => StepPreview(-1);
+            _standalonePreview.NavigateNextRequested += () => StepPreview(+1);
             _standalonePreview.OpenRequested += () =>
             {
                 if (_returnFromPreview?.View.Selection is { } path)
+                {
+                    _returnFromPreview = null;
+                    _standalonePreview.Hide();
                     _launcher.Open(ToEntry(new FileSearchResult(path, false, null, null)));
+                }
             };
             _standalonePreview.VisibleChanged += (_, _) =>
             {
-                if (!_standalonePreview.Visible && _standalonePreview.Alongside) { _returnFromPreview = null; return; }
                 if (!_standalonePreview.Visible && !Disposing && !IsDisposed && _returnFromPreview is { } pending)
                     BeginInvoke(() =>
                     {
@@ -305,14 +306,17 @@ public sealed partial class FileSearchPopup
                 view.Scroll.Restore(_results, view.Selection);
             }
         }
+        SetPreviewExpanded(origin.WasExpanded, resizeWindow: false);
         ActiveControl = _results;
         if (!Visible) Show();
         WindowActivator.TryForceForeground(Handle);
         _results.Focus();
-        _standalonePreview!.Hide();
+        if (_standalonePreview is { IsDisposed: false, Visible: true })
+            _standalonePreview.Hide();
+        if (origin.WasExpanded && Selected is { IsFolder: false } selected)
+            ShowEmbeddedPreview(selected);
         if (view.Folder != null || view.Page == null)
             _ = SearchAsync(view.Selection, keepRows: view.Folder != null && view.Page != null);
-        if (!_compact && view.Page != null) PreviewSelected();
     }
 
     private void CancelRecentMenu()

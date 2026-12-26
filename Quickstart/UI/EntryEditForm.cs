@@ -44,7 +44,7 @@ public sealed class EntryEditForm : Form
         Padding = new Padding(10);
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyDialog(this);
 
         _root = new TableLayoutPanel
         {
@@ -128,7 +128,7 @@ public sealed class EntryEditForm : Form
         {
             SizeMode = PictureBoxSizeMode.Zoom,
             BorderStyle = BorderStyle.FixedSingle,
-            BackColor = Color.White,
+            BackColor = UiTheme.Card,
             Margin = new Padding(0, 0, 10, 0)
         };
         _chooseIconBtn = new RoundedButton { Text = "选择图片...", Margin = new Padding(0, 0, 8, 0) };

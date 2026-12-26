@@ -44,8 +44,7 @@ public sealed class DialogQuickBar : Form
         StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None;
         Font = UiTheme.CreateFont(9f);
-        BackColor = UiTheme.Surface;
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyPopupFrame(this);
         Controls.AddRange([_query, _recent, _favorites, _manage, _close, _shortcuts, _results, _status]);
         _results.Columns.Add("目录"); _results.Columns.Add("上一级");
         _shortcuts.SizeChanged += (_, _) => LayoutShortcutLabels();
@@ -75,7 +74,6 @@ public sealed class DialogQuickBar : Form
             if (item?.Tag is string path) await NavigateAsync(path);
         };
         VisibleChanged += (_, _) => { if (!Visible) CancelSearch(); };
-        Paint += (_, e) => ControlPaint.DrawBorder(e.Graphics, ClientRectangle, UiTheme.Border, ButtonBorderStyle.Solid);
     }
 
     public void Bind(FileDialogTarget target)

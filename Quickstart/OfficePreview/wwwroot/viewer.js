@@ -1,10 +1,10 @@
 const params = new URLSearchParams(location.search);
-const token = params.get('token');
-const kind = params.get('kind');
-const isMarkdown = ['md', 'markdown'].includes(kind);
-const isImage = ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'ico'].includes(kind);
-const isText = kind === 'docx' || isMarkdown;
-const standalone = params.get('standalone') === '1';
+let token = params.get('token') || '';
+let kind = params.get('kind') || '';
+let isMarkdown = false;
+let isImage = false;
+let isText = false;
+let standalone = params.get('standalone') === '1';
 const content = document.querySelector('#content');
 const message = document.querySelector('#message');
 const copyButton = document.querySelector('#selection-copy');
@@ -14,7 +14,32 @@ let sheetSelection = false;
 let dragging = false;
 let selectionFrame = 0;
 let fitFrame = 0;
+let loadSeq = 0;
 const sheetWidths = new WeakMap();
+const loadedModules = new Map();
+const loadedStyles = new Map();
+
+function updateKindFlags() {
+  isMarkdown = ['md', 'markdown'].includes(kind);
+  isImage = ['png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'ico'].includes(kind);
+  isText = kind === 'docx' || isMarkdown;
+}
+updateKindFlags();
+
+// CSS zoom scales pointer offsets, while the grid maps them as unscaled layout
+// coordinates. Normalize in capture before the renderer handles the pointer.
+function normalizeSheetPointer(event) {
+  if (!preview?.wrapper || !(event.target instanceof Element) || !preview.wrapper.contains(event.target)) return;
+  const scale = Number(preview.wrapper.style.zoom) || 1;
+  if (scale === 1) return;
+  Object.defineProperties(event, {
+    offsetX: { value: event.offsetX / scale, configurable: true },
+    offsetY: { value: event.offsetY / scale, configurable: true },
+  });
+}
+for (const type of ['mousedown', 'mousemove', 'mouseout']) {
+  window.addEventListener(type, normalizeSheetPointer, true);
+}
 
 function hideSelection() { copyButton.hidden = true; }
 function textSelection() {
@@ -57,17 +82,15 @@ function scheduleSelection() {
 }
 copyButton.addEventListener('pointerdown', event => event.preventDefault()); // Preserve the document selection.
 copyButton.addEventListener('click', () => { copy(); hideSelection(); });
-if (standalone) {
-  document.addEventListener('selectionchange', () => { if (isText) scheduleSelection(); });
-  content.addEventListener('pointerdown', () => { dragging = true; hideSelection(); });
-  window.addEventListener('pointerup', () => { if (dragging) { dragging = false; scheduleSelection(); } });
-  window.addEventListener('pointercancel', () => { dragging = false; hideSelection(); });
-  content.addEventListener('scroll', hideSelection, true);
-  content.addEventListener('click', event => {
-    if (event.target.closest('.x-spreadsheet-bottombar')) { sheetSelection = false; hideSelection(); scheduleFit(); }
-  });
-  window.addEventListener('resize', scheduleFit);
-}
+document.addEventListener('selectionchange', () => { if (standalone && isText) scheduleSelection(); });
+content.addEventListener('pointerdown', () => { if (standalone) { dragging = true; hideSelection(); } });
+window.addEventListener('pointerup', () => { if (standalone && dragging) { dragging = false; scheduleSelection(); } });
+window.addEventListener('pointercancel', () => { if (standalone) dragging = false; hideSelection(); });
+content.addEventListener('scroll', hideSelection, true);
+content.addEventListener('click', event => {
+  if (standalone && event.target.closest('.x-spreadsheet-bottombar')) { sheetSelection = false; hideSelection(); scheduleFit(); }
+});
+window.addEventListener('resize', () => { if (standalone) scheduleFit(); });
 
 function scheduleFit() {
   if (standalone && !fitFrame) fitFrame = requestAnimationFrame(fitContent);
@@ -88,7 +111,6 @@ function enableSheetTabScrolling() {
 function fitContent() {
   fitFrame = 0;
   if (!ready) return;
-  hideSelection();
   if (kind === 'docx') {
     const pages = [...content.querySelectorAll('.docx-wrapper > section.docx')];
     const widest = pages.reduce((width, page) => Math.max(width, page.offsetWidth), 1);
@@ -105,17 +127,24 @@ function fitContent() {
     // Fit typical sheets, but keep very wide sheets legible and allow their own grid scrollbar.
     const scale = Math.max(0.8, Math.min(1, content.clientWidth / Math.max(1, sheetWidths.get(data))));
     const wrapper = preview.wrapper;
-    wrapper.style.zoom = scale;
-    wrapper.style.width = `${Math.floor(content.clientWidth / scale)}px`;
-    wrapper.style.height = `${Math.floor(content.clientHeight / scale)}px`;
-    sheet.reload();
+    const nextZoom = String(scale);
+    const nextW = `${Math.floor(content.clientWidth / scale)}px`;
+    const nextH = `${Math.floor(content.clientHeight / scale)}px`;
+    if (wrapper.style.zoom !== nextZoom || wrapper.style.width !== nextW || wrapper.style.height !== nextH) {
+      wrapper.style.zoom = nextZoom;
+      wrapper.style.width = nextW;
+      wrapper.style.height = nextH;
+      sheet.reload();
+    }
   }
+  scheduleSelection();
 }
 
 function notify(type, text = '', details) {
   window.chrome?.webview?.postMessage({ type, token, text, ...details });
 }
-function fail(error) {
+function fail(error, seq) {
+  if (seq !== undefined && seq !== loadSeq) return;
   ready = false;
   hideSelection();
   content.replaceChildren();
@@ -184,73 +213,143 @@ document.addEventListener('copy', event => {
 }, true);
 // Also supports Ctrl+C when the upstream read-only grid has blurred its input.
 document.addEventListener('keydown', event => {
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'c') {
+    event.preventDefault(); event.stopImmediatePropagation(); notify('copyFile'); return;
+  }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c' && !isText) {
     event.preventDefault(); event.stopImmediatePropagation(); copy();
   }
   if (event.key === 'Escape') notify('escape');
+  if (event.altKey && event.key === 'ArrowUp') { event.preventDefault(); notify('prev'); }
+  if (event.altKey && event.key === 'ArrowDown') { event.preventDefault(); notify('next'); }
 }, true);
 document.addEventListener('click', event => {
   if (event.target.closest('a')) event.preventDefault();
 }, true);
 
-async function readDocument() {
-  const response = await fetch(`/document/${token}.${kind}`, { cache: 'no-store' });
+function ensureModule(moduleKind) {
+  let promise = loadedModules.get(moduleKind);
+  if (!promise) {
+    promise = import(`./vendor/${moduleKind}.js`);
+    loadedModules.set(moduleKind, promise);
+  }
+  return promise;
+}
+
+function ensureStyle(moduleKind) {
+  let promise = loadedStyles.get(moduleKind);
+  if (!promise) {
+    promise = new Promise((resolve, reject) => {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = `vendor/${moduleKind}.css`;
+      link.onload = resolve;
+      link.onerror = reject;
+      document.head.append(link);
+    });
+    loadedStyles.set(moduleKind, promise);
+  }
+  return promise;
+}
+
+function resetDocumentView(clearMessage = '') {
+  ready = false;
+  sheetSelection = false;
+  dragging = false;
+  hideSelection();
+  try { preview?.destroy?.(); } catch {}
+  preview = null;
+  content.replaceChildren();
+  content.scrollTop = 0;
+  content.scrollLeft = 0;
+  document.body.classList.remove('docx', 'excel', 'markdown', 'image');
+  document.body.classList.toggle('standalone', standalone);
+  message.textContent = clearMessage;
+  message.hidden = !clearMessage;
+}
+
+async function readDocument(docToken, docKind) {
+  const response = await fetch(`/document/${docToken}.${docKind}`, { cache: 'no-store' });
   if (!response.ok) throw new Error('文件已切换或无法读取。');
   return response.arrayBuffer();
 }
 
-async function load() {
+async function load(nextToken = token, nextKind = kind, nextStandalone = standalone) {
+  const seq = ++loadSeq;
+  token = nextToken || '';
+  kind = nextKind || '';
+  standalone = Boolean(nextStandalone);
+  updateKindFlags();
+  resetDocumentView();
   if (!token || !(['docx', 'xlsx', 'xlsm', 'xls'].includes(kind) || isMarkdown || isImage)) return;
   const start = performance.now();
-  if (isMarkdown || isImage) {
-    document.body.classList.add(isImage ? 'image' : 'markdown');
-    document.body.classList.toggle('standalone', standalone);
-    const url = `/document/${token}.${kind}`;
-    let dimensions;
-    if (isImage) {
-      const img = document.createElement('img');
-      img.alt = '图片预览'; img.src = url;
-      await img.decode();
-      dimensions = { width: img.naturalWidth, height: img.naturalHeight };
-      img.addEventListener('click', () => img.classList.toggle('actual-size'));
-      content.replaceChildren(img);
-    } else {
-      const [module, buffer] = await Promise.all([import('./vendor/markdown.js'), readDocument()]);
-      const bytes = new Uint8Array(buffer);
-      const encoding = bytes[0] === 255 && bytes[1] === 254 ? 'utf-16le' : bytes[0] === 254 && bytes[1] === 255 ? 'utf-16be' : 'utf-8';
-      module.render(new TextDecoder(encoding).decode(buffer), content, token);
+  try {
+    if (isMarkdown || isImage) {
+      document.body.classList.add(isImage ? 'image' : 'markdown');
+      document.body.classList.toggle('standalone', standalone);
+      const url = `/document/${token}.${kind}`;
+      let dimensions;
+      if (isImage) {
+        const img = document.createElement('img');
+        img.alt = '图片预览'; img.src = url;
+        await img.decode();
+        if (seq !== loadSeq) return;
+        dimensions = { width: img.naturalWidth, height: img.naturalHeight };
+        img.addEventListener('click', () => img.classList.toggle('actual-size'));
+        content.replaceChildren(img);
+      } else {
+        const [module, buffer] = await Promise.all([ensureModule('markdown'), readDocument(token, kind)]);
+        if (seq !== loadSeq) return;
+        const bytes = new Uint8Array(buffer);
+        const encoding = bytes[0] === 255 && bytes[1] === 254 ? 'utf-16le' : bytes[0] === 254 && bytes[1] === 255 ? 'utf-16be' : 'utf-8';
+        module.render(new TextDecoder(encoding).decode(buffer), content, token);
+      }
+      if (seq !== loadSeq) return;
+      message.hidden = true; ready = true;
+      notify('ready', `${Math.round(performance.now() - start)} ms`, dimensions);
+      return;
     }
-    message.hidden = true; ready = true;
-    notify('ready', `${Math.round(performance.now() - start)} ms`, dimensions);
-    return;
+    document.body.classList.add(kind === 'docx' ? 'docx' : 'excel');
+    document.body.classList.toggle('standalone', standalone);
+    message.textContent = '正在解析文档…';
+    message.hidden = false;
+    const moduleKind = kind === 'docx' ? 'docx' : 'excel';
+    const [module, buffer] = await Promise.all([
+      ensureModule(moduleKind),
+      readDocument(token, kind),
+      ensureStyle(moduleKind)
+    ]);
+    if (seq !== loadSeq) return;
+    message.hidden = true;
+    preview = module.default.init(content, kind === 'docx'
+      ? { renderAltChunks: false, ignoreLastRenderedPageBreak: false, useBase64URL: false }
+      : { xls: kind === 'xls', minRowLength: 30, minColLength: 10, showContextmenu: false,
+          cellSelected: selectedCell, cellsSelected: selectedCell });
+    await preview.preview(buffer);
+    if (seq !== loadSeq) { try { preview?.destroy?.(); } catch {} return; }
+    if (moduleKind === 'excel') enableSheetTabScrolling();
+    ready = true;
+    if (standalone) fitContent();
+    notify('ready', `${Math.round(performance.now() - start)} ms`);
+  } catch (error) {
+    fail(error, seq);
   }
-  document.body.classList.add(kind === 'docx' ? 'docx' : 'excel');
-  document.body.classList.toggle('standalone', standalone);
-  message.textContent = '正在解析文档…';
-  const moduleKind = kind === 'docx' ? 'docx' : 'excel';
-  const link = document.createElement('link');
-  link.rel = 'stylesheet'; link.href = `vendor/${moduleKind}.css`;
-  const styleReady = new Promise((resolve, reject) => { link.onload = resolve; link.onerror = reject; });
-  document.head.append(link);
-  const [module, buffer] = await Promise.all([
-    import(`./vendor/${moduleKind}.js`),
-    readDocument(),
-    styleReady
-  ]);
-  message.hidden = true;
-  preview = module.default.init(content, kind === 'docx'
-    ? { renderAltChunks: false, ignoreLastRenderedPageBreak: false, useBase64URL: false }
-    : { xls: kind === 'xls', minRowLength: 30, minColLength: 10, showContextmenu: false,
-        cellSelected: selectedCell, cellsSelected: selectedCell });
-  await preview.preview(buffer);
-  if (moduleKind === 'excel') enableSheetTabScrolling();
-  ready = true;
-  if (standalone) fitContent();
-  notify('ready', `${Math.round(performance.now() - start)} ms`);
 }
 function selectedCell() {
   if (!ready || !standalone) return;
   sheetSelection = true;
   scheduleSelection();
 }
-load().catch(fail);
+window.chrome?.webview?.addEventListener('message', event => {
+  const data = event.data;
+  if (!data || typeof data !== 'object') return;
+  if (data.type === 'load') {
+    load(data.token, data.kind, data.standalone);
+  } else if (data.type === 'clear') {
+    loadSeq++;
+    token = '';
+    kind = '';
+    resetDocumentView();
+  }
+});
+if (token && kind) load();

@@ -6,22 +6,22 @@ using Quickstart.Utils;
 public sealed class SettingsForm : Form
 {
     // ── 视觉令牌（与主界面 / ButtonStyler 对齐）────────────────────────
-    private static readonly Color BgApp = Color.FromArgb(250, 250, 250);
-    private static readonly Color BgNav = Color.FromArgb(244, 245, 247);
-    private static readonly Color BgContent = Color.FromArgb(250, 250, 250);
-    private static readonly Color BgCard = Color.White;
-    private static readonly Color BgBottom = Color.FromArgb(255, 255, 255);
-    private static readonly Color BorderSoft = Color.FromArgb(228, 230, 234);
-    private static readonly Color BorderCard = Color.FromArgb(232, 234, 238);
-    private static readonly Color TextPrimary = Color.FromArgb(32, 33, 36);
-    private static readonly Color TextSecondary = Color.FromArgb(90, 96, 105);
-    private static readonly Color TextMuted = Color.FromArgb(138, 143, 152);
-    private static readonly Color TextLabel = Color.FromArgb(72, 78, 88);
-    private static readonly Color Accent = Color.FromArgb(96, 170, 255);
-    private static readonly Color AccentSoft = Color.FromArgb(232, 242, 255);
-    private static readonly Color AccentText = Color.FromArgb(36, 99, 168);
+    private static readonly Color BgApp = UiTheme.Card;
+    private static readonly Color BgNav = UiTheme.SurfaceAlt;
+    private static readonly Color BgContent = UiTheme.Surface;
+    private static readonly Color BgCard = UiTheme.Card;
+    private static readonly Color BgBottom = UiTheme.Card;
+    private static readonly Color BorderSoft = UiTheme.Border;
+    private static readonly Color BorderCard = UiTheme.BorderSubtle;
+    private static readonly Color TextPrimary = UiTheme.TextPrimary;
+    private static readonly Color TextSecondary = UiTheme.TextSecondary;
+    private static readonly Color TextMuted = UiTheme.TextMuted;
+    private static readonly Color TextLabel = UiTheme.TextSecondary;
+    private static readonly Color Accent = UiTheme.Accent;
+    private static readonly Color AccentSoft = UiTheme.SelectionFill;
+    private static readonly Color AccentText = UiTheme.AccentText;
 
-    private const string UiFont = "Microsoft YaHei UI";
+    private const string UiFont = UiTheme.FontFamily;
 
     private readonly ConfigManager _configManager;
     private readonly TextBox _tcPathBox;
@@ -1164,7 +1164,7 @@ public sealed class SettingsForm : Form
 
         var inset = UiScaleHelper.Scale(this, 4);
         var pill = Rectangle.Inflate(e.Bounds, -inset, -UiScaleHelper.Scale(this, 2));
-        using (var path = CreateRoundRect(pill, UiScaleHelper.Scale(this, 8)))
+        using (var path = FormStyler.CreateRoundedPath(pill, UiScaleHelper.Scale(this, FormStyler.ControlCornerRadius)))
         using (var brush = new SolidBrush(bg))
             e.Graphics.FillPath(brush, path);
 
@@ -1196,24 +1196,6 @@ public sealed class SettingsForm : Form
             textRect,
             fg,
             TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-    }
-
-    private static System.Drawing.Drawing2D.GraphicsPath CreateRoundRect(Rectangle bounds, int radius)
-    {
-        var path = new System.Drawing.Drawing2D.GraphicsPath();
-        if (radius <= 0)
-        {
-            path.AddRectangle(bounds);
-            return path;
-        }
-
-        var d = radius * 2;
-        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
-        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
-        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
-        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
-        path.CloseFigure();
-        return path;
     }
 
     private async Task DetectPathAsync(Button button, Func<string?> detect, TextBox target, string productName, string notFoundMessage)

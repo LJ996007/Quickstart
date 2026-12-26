@@ -32,7 +32,7 @@ public sealed class AiSkillEditForm : Form
         Padding = UiScaleHelper.ScalePadding(this, new Padding(14));
         ClientSize = new Size(760, 640);
         MinimumSize = SizeFromClientSize(new Size(680, 560));
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyDialog(this);
 
         var inputHeight = UiScaleHelper.GetInputHeight(this, 32);
         _nameBox = new TextBox { Text = skill.Name, Dock = DockStyle.Fill, MinimumSize = new Size(0, inputHeight) };
@@ -82,7 +82,7 @@ public sealed class AiSkillEditForm : Form
         {
             Text = "步骤",
             AutoSize = true,
-            ForeColor = Color.FromArgb(72, 72, 72),
+            ForeColor = UiTheme.TextSecondary,
             Margin = new Padding(0, 2, 0, 5)
         }, 0, 3);
         root.Controls.Add(_stepsBox, 0, 4);
@@ -260,7 +260,7 @@ public sealed class AiSkillEditForm : Form
         {
             Text = labelText,
             AutoSize = true,
-            ForeColor = Color.FromArgb(72, 72, 72),
+            ForeColor = UiTheme.TextSecondary,
             Margin = new Padding(0, 0, 0, 5)
         };
         var panel = new TableLayoutPanel
@@ -313,7 +313,7 @@ public sealed class AiSkillEditForm : Form
             Font = new Font("Microsoft YaHei UI", 9.5f);
             ClientSize = new Size(460, 180);
             Padding = new Padding(14);
-            FormStyler.ApplyRounded(this);
+            FormStyler.ApplyDialog(this);
 
             _promptBox = new ComboBox
             {
@@ -354,7 +354,7 @@ public sealed class AiSkillEditForm : Form
             {
                 Text = "选择要加入 Skill 的 Prompt",
                 AutoSize = true,
-                ForeColor = Color.FromArgb(72, 72, 72),
+                ForeColor = UiTheme.TextSecondary,
                 Margin = new Padding(0, 0, 0, 8)
             }, 0, 0);
             root.Controls.Add(_promptBox, 0, 1);
@@ -389,7 +389,7 @@ public sealed class AiSkillEditForm : Form
             ClientSize = new Size(640, 440);
             MinimumSize = SizeFromClientSize(new Size(560, 380));
             Padding = new Padding(14);
-            FormStyler.ApplyRounded(this);
+            FormStyler.ApplyDialog(this);
 
             _templateBox = new TextBox
             {
@@ -433,7 +433,7 @@ public sealed class AiSkillEditForm : Form
             {
                 Text = "自定义步骤模板（必须包含 {文本}）",
                 AutoSize = true,
-                ForeColor = Color.FromArgb(72, 72, 72),
+                ForeColor = UiTheme.TextSecondary,
                 Margin = new Padding(0, 0, 0, 8)
             }, 0, 0);
             root.Controls.Add(_templateBox, 0, 1);

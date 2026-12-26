@@ -15,6 +15,8 @@ public sealed class AiPopup : Form
     private readonly AiClient _aiClient;
     private readonly SkillRunner _skillRunner;
 
+    private readonly TableLayoutPanel _inner;
+    private readonly TableLayoutPanel _selectorRow;
     private readonly ComboBox _modeBox;
     private readonly ComboBox _actionBox;
     private readonly TextBox _inputBox;
@@ -24,7 +26,9 @@ public sealed class AiPopup : Form
     private readonly Button _cancelButton;
     private readonly Button _copyButton;
     private readonly Button _settingsButton;
+    private readonly Button _backButton;
     private readonly Button _closeButton;
+    private readonly ToolTip _toolTips = new();
     private string _resultMarkdown = string.Empty;
     private CancellationTokenSource? _runCts;
     private CancellationTokenSource? _captureCts;
@@ -33,6 +37,7 @@ public sealed class AiPopup : Form
     private Screen? _targetScreen;
 
     public event Action<Form?>? ShowAiSettings;
+    public event Action<Point>? BackToPickerRequested;
 
     public AiPopup(
         ConfigManager configManager,
@@ -52,73 +57,94 @@ public sealed class AiPopup : Form
         StartPosition = FormStartPosition.Manual;
         Size = PopupLogicalSize;
         MinimumSize = MinimumPopupLogicalSize;
-        BackColor = Color.FromArgb(250, 250, 250);
         TopMost = true;
+        KeyPreview = true;
         Padding = new Padding(1);
         SetStyle(ControlStyles.ResizeRedraw, true);
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyPopupFrame(this);
+        FormStyler.DisablePopupTransitions(this);
 
-        var inner = new TableLayoutPanel
+        _inner = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            BackColor = Color.FromArgb(250, 250, 250),
+            BackColor = UiTheme.Card,
             ColumnCount = 1,
             RowCount = 6,
             Padding = new Padding(10)
         };
+        var inner = _inner;
         inner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         inner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         inner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        inner.RowStyles.Add(new RowStyle(SizeType.Percent, 43));
+        inner.RowStyles.Add(new RowStyle(SizeType.Percent, 66));
         inner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        inner.RowStyles.Add(new RowStyle(SizeType.Percent, 57));
+        inner.RowStyles.Add(new RowStyle(SizeType.Percent, 34));
         inner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
         var titleRow = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 2,
+            ColumnCount = 3,
             AutoSize = true,
             Margin = new Padding(0, 0, 0, 8)
         };
+        titleRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         titleRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         titleRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _backButton = new FileSearchIconButton(FileSearchGlyph.Back, "返回动作选择")
+        {
+            Margin = new Padding(0, 0, 6, 0),
+            TabStop = false
+        };
+        _backButton.Click += (_, _) =>
+        {
+            var anchor = new Point(Left + Width / 2, Top + Height / 2);
+            Hide();
+            BackToPickerRequested?.Invoke(anchor);
+        };
+        _toolTips.SetToolTip(_backButton, "返回左滑动作选择");
+        titleRow.Controls.Add(_backButton, 0, 0);
         var titleLabel = new Label
         {
             Text = "AI 助手",
             AutoSize = true,
-            Font = new Font("Microsoft YaHei UI", 12f, FontStyle.Bold),
-            ForeColor = Color.FromArgb(40, 40, 40),
-            Margin = new Padding(0, 2, 0, 0)
+            Font = UiTheme.CreateWindowTitleFont(),
+            ForeColor = UiTheme.TextPrimary,
+            Margin = new Padding(0, 3, 0, 0)
         };
-        titleRow.Controls.Add(titleLabel, 0, 0);
-        _closeButton = CreateCloseButton();
+        titleRow.Controls.Add(titleLabel, 1, 0);
+        _closeButton = new FileSearchIconButton(FileSearchGlyph.Close, "关闭")
+        {
+            Margin = new Padding(8, 0, 0, 0),
+            TabStop = false
+        };
         _closeButton.Click += (_, _) => Hide();
-        titleRow.Controls.Add(_closeButton, 1, 0);
+        _toolTips.SetToolTip(_closeButton, "关闭（Esc）");
+        titleRow.Controls.Add(_closeButton, 2, 0);
         InstallTitleDragHandlers(titleRow, titleLabel);
 
-        _modeBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        _modeBox = new RoundedComboBox { Anchor = AnchorStyles.Left };
         _modeBox.Items.AddRange(["Prompt", "Skill"]);
         _modeBox.SelectedIndex = 0;
         _modeBox.SelectedIndexChanged += (_, _) => RefreshActions();
 
-        _actionBox = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
+        _actionBox = new RoundedComboBox { Anchor = AnchorStyles.Left | AnchorStyles.Right };
 
-        var selectorRow = new TableLayoutPanel
+        _selectorRow = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
             ColumnCount = 4,
             AutoSize = true,
             Margin = new Padding(0, 0, 0, 8)
         };
-        selectorRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        selectorRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
-        selectorRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        selectorRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        selectorRow.Controls.Add(CreateInlineLabel("类型"), 0, 0);
-        selectorRow.Controls.Add(_modeBox, 1, 0);
-        selectorRow.Controls.Add(CreateInlineLabel("动作"), 2, 0);
-        selectorRow.Controls.Add(_actionBox, 3, 0);
+        _selectorRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _selectorRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _selectorRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _selectorRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _selectorRow.Controls.Add(CreateInlineLabel("类型"), 0, 0);
+        _selectorRow.Controls.Add(_modeBox, 1, 0);
+        _selectorRow.Controls.Add(CreateInlineLabel("动作"), 2, 0);
+        _selectorRow.Controls.Add(_actionBox, 3, 0);
 
         _inputBox = new TextBox
         {
@@ -133,9 +159,8 @@ public sealed class AiPopup : Form
         {
             Dock = DockStyle.Fill,
             ReadOnly = true,
-            BorderStyle = BorderStyle.FixedSingle,
-            BackColor = Color.White,
-            ForeColor = Color.FromArgb(32, 33, 36),
+            BackColor = UiTheme.Card,
+            ForeColor = UiTheme.TextPrimary,
             Font = new Font("Microsoft YaHei UI", 9.5f),
             DetectUrls = true,
             ScrollBars = RichTextBoxScrollBars.Vertical,
@@ -148,7 +173,7 @@ public sealed class AiPopup : Form
             Text = "就绪",
             AutoSize = false,
             Dock = DockStyle.Fill,
-            ForeColor = Color.Gray,
+            ForeColor = UiTheme.TextSecondary,
             TextAlign = ContentAlignment.MiddleLeft,
             AutoEllipsis = true,
             Margin = new Padding(0)
@@ -196,7 +221,7 @@ public sealed class AiPopup : Form
         buttonsRow.Controls.Add(buttonFlow, 1, 0);
 
         inner.Controls.Add(titleRow, 0, 0);
-        inner.Controls.Add(selectorRow, 0, 1);
+        inner.Controls.Add(_selectorRow, 0, 1);
         inner.Controls.Add(CreateLabeledBox("输入", _inputBox), 0, 2);
         inner.Controls.Add(new Label { Height = 8, Dock = DockStyle.Fill }, 0, 3);
         inner.Controls.Add(CreateLabeledBox("结果", _resultBox), 0, 4);
@@ -254,8 +279,20 @@ public sealed class AiPopup : Form
         _captureCts = new CancellationTokenSource();
         _inputBox.Clear();
         _inputBox.Modified = false;
+        ApplySplitRatio(focusResult: false);
         SetResultMarkdown(string.Empty);
         _statusLabel.Text = "正在读取选中内容...";
+    }
+
+    private void ApplySplitRatio(bool focusResult)
+    {
+        var inputPercent = focusResult ? 30f : 66f;
+        var resultPercent = 100f - inputPercent;
+        if (Math.Abs(_inner.RowStyles[2].Height - inputPercent) < 0.1f) return;
+        _inner.SuspendLayout();
+        _inner.RowStyles[2].Height = inputPercent;
+        _inner.RowStyles[4].Height = resultPercent;
+        _inner.ResumeLayout(true);
     }
 
     private async Task CaptureInputAsync(CancellationTokenSource captureCts, IntPtr captureSourceWindow, bool autoRun)
@@ -387,6 +424,7 @@ public sealed class AiPopup : Form
         }
 
         SetRunning(true);
+        ApplySplitRatio(focusResult: true);
         SetResultMarkdown(string.Empty);
         _runCts = new CancellationTokenSource();
 
@@ -596,7 +634,14 @@ public sealed class AiPopup : Form
         _cancelButton.Size = UiScaleHelper.GetButtonSize(this, _cancelButton.Text, _cancelButton.Font, 76, 32, horizontalLogicalPadding: 12);
         _copyButton.Size = UiScaleHelper.GetButtonSize(this, _copyButton.Text, _copyButton.Font, 96, 32, horizontalLogicalPadding: 12);
         _settingsButton.Size = UiScaleHelper.GetButtonSize(this, _settingsButton.Text, _settingsButton.Font, 92, 32, horizontalLogicalPadding: 12);
-        _closeButton.Size = new Size(UiScaleHelper.Scale(this, 30), UiScaleHelper.Scale(this, 30));
+        _backButton.Size = new Size(UiScaleHelper.Scale(this, UiTheme.TitleButtonWidth),
+            UiScaleHelper.Scale(this, UiTheme.TitleButtonHeight));
+        _closeButton.Size = new Size(UiScaleHelper.Scale(this, UiTheme.TitleButtonWidth),
+            UiScaleHelper.Scale(this, UiTheme.TitleButtonHeight));
+        _modeBox.Width = UiScaleHelper.Scale(this, 106);
+        _modeBox.ItemHeight = _actionBox.ItemHeight = UiScaleHelper.Scale(this, 24);
+        // Owner-drawn combo boxes can be taller than the font-based TableLayoutPanel measurement.
+        _selectorRow.MinimumSize = new Size(0, UiScaleHelper.Scale(this, 38));
 
         // 尺寸始终按目标显示器重算（隐藏期间的分辨率/DPI 变化也要在下次呼出时立即生效）。
         EnsurePopupSizeForScreen(ResolveLayoutScreen());
@@ -652,10 +697,10 @@ public sealed class AiPopup : Form
         Text = text,
         AutoSize = true,
         Anchor = AnchorStyles.Left,
-        Margin = new Padding(0, 6, 6, 0)
+        Margin = new Padding(0, 0, 6, 0)
     };
 
-    private static Control CreateLabeledBox(string labelText, Control input)
+    private static Control CreateLabeledBox(string labelText, TextBoxBase input)
     {
         var panel = new TableLayoutPanel
         {
@@ -672,9 +717,19 @@ public sealed class AiPopup : Form
             Text = labelText,
             AutoSize = true,
             Margin = new Padding(0, 0, 0, 4),
-            ForeColor = Color.FromArgb(80, 80, 80)
+            ForeColor = UiTheme.TextSecondary
         }, 0, 0);
-        panel.Controls.Add(input, 0, 1);
+        var frame = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        void SetInset() => frame.Padding = new Padding(UiScaleHelper.Scale(frame, 6));
+        SetInset();
+        frame.DpiChangedAfterParent += (_, _) => SetInset();
+        frame.Paint += (_, e) => FormStyler.DrawRoundedSurface(e.Graphics, frame,
+            FormStyler.ControlCornerRadius, Color.Empty, input.Focused ? UiTheme.Accent : UiTheme.Border);
+        input.BorderStyle = BorderStyle.None;
+        input.GotFocus += (_, _) => frame.Invalidate();
+        input.LostFocus += (_, _) => frame.Invalidate();
+        frame.Controls.Add(input);
+        panel.Controls.Add(frame, 0, 1);
         return panel;
     }
 
@@ -733,19 +788,30 @@ public sealed class AiPopup : Form
             m.Result = (IntPtr)HTCAPTION;
     }
 
-    protected override void OnPaintBackground(PaintEventArgs e)
-    {
-        base.OnPaintBackground(e);
-        using var pen = new Pen(Color.FromArgb(220, 220, 220));
-        e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-    }
-
     private bool IsInDraggableTitleArea(Point screenPoint, Point clientPoint)
     {
         if (_closeButton.RectangleToScreen(_closeButton.ClientRectangle).Contains(screenPoint))
             return false;
+        if (_backButton.RectangleToScreen(_backButton.ClientRectangle).Contains(screenPoint))
+            return false;
 
         return clientPoint.Y <= UiScaleHelper.Scale(this, 44);
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == Keys.Escape)
+        {
+            Hide();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) _toolTips.Dispose();
+        base.Dispose(disposing);
     }
 
     private void InstallTitleDragHandlers(params Control[] controls)
@@ -857,27 +923,6 @@ public sealed class AiPopup : Form
         var x = unchecked((short)(value & 0xFFFF));
         var y = unchecked((short)((value >> 16) & 0xFFFF));
         return new Point(x, y);
-    }
-
-    private static Button CreateCloseButton()
-    {
-        var button = new Button
-        {
-            Text = "×",
-            TextAlign = ContentAlignment.MiddleCenter,
-            Font = new Font("Segoe UI", 12f, FontStyle.Regular),
-            FlatStyle = FlatStyle.Flat,
-            BackColor = Color.FromArgb(250, 250, 250),
-            ForeColor = Color.FromArgb(60, 60, 60),
-            UseVisualStyleBackColor = false,
-            Cursor = Cursors.Hand,
-            Margin = new Padding(8, 0, 0, 0),
-            TabStop = false
-        };
-        button.FlatAppearance.BorderSize = 0;
-        button.FlatAppearance.MouseOverBackColor = Color.FromArgb(235, 235, 235);
-        button.FlatAppearance.MouseDownBackColor = Color.FromArgb(225, 225, 225);
-        return button;
     }
 
     private const int WM_NCHITTEST = 0x0084;

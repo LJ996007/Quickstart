@@ -26,10 +26,14 @@ public sealed class OfficePreviewPane : UserControl
     private readonly Button _copyAll = new() { Text = "复制全文", AutoSize = true, Enabled = false, Visible = false };
     private readonly Button _open = new() { Text = "打开", AccessibleName = "用默认程序打开", AutoSize = true, Enabled = false };
     private readonly FileSearchIconButton _back = new(FileSearchGlyph.Back, "返回目录") { Visible = false };
+    private readonly FileSearchIconButton _prev = new(FileSearchGlyph.Previous, "上一个文件（Alt+上箭头）") { Visible = false };
+    private readonly FileSearchIconButton _next = new(FileSearchGlyph.Next, "下一个文件（Alt+下箭头）") { Visible = false };
+    private readonly FileSearchIconButton _copyFile = new(FileSearchGlyph.CopyFile, "复制文件（Ctrl+Shift+C，可直接粘贴发送）") { Visible = false, Enabled = false };
+    private readonly FileSearchIconButton _detach = new(FileSearchGlyph.PopOut, "独立窗口预览（空格）") { Visible = false };
     private readonly FileSearchIconButton _pin = new(FileSearchGlyph.Pin, "钉在最前面") { Visible = false };
     private readonly FileSearchIconButton _maximize = new(FileSearchGlyph.Maximize, "最大化预览") { Visible = false };
     private readonly FileSearchIconButton _close = new(FileSearchGlyph.Close, "关闭预览") { Visible = false };
-    private readonly TableLayoutPanel _toolbar = new() { Dock = DockStyle.Fill, ColumnCount = 8, RowCount = 1,
+    private readonly TableLayoutPanel _toolbar = new() { Dock = DockStyle.Fill, ColumnCount = 12, RowCount = 1,
         Margin = Padding.Empty, Visible = false };
     private readonly TableLayoutPanel _layout = new() { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, Margin = Padding.Empty };
     private bool _sizingHeader;
@@ -48,7 +52,10 @@ public sealed class OfficePreviewPane : UserControl
     private int _revision;
     private int _copyRevision;
     private bool _ready;
+    private bool _viewerHosted;
     private bool _standalone;
+    private bool _embedded;
+    private bool _showNavButtons;
     private bool _pinned;
     private readonly SemaphoreSlim _imageGate = new(1, 1);
     private long _imageBytes;
@@ -56,6 +63,9 @@ public sealed class OfficePreviewPane : UserControl
     public event EventHandler? OpenRequested;
     internal event EventHandler? BackRequested;
     internal event EventHandler? MaximizeRequested;
+    internal event EventHandler? NavigatePreviousRequested;
+    internal event EventHandler? NavigateNextRequested;
+    internal event EventHandler? DetachRequested;
     public event EventHandler? EscapeRequested;
     internal static event Action<string>? FilePreviewed;
     /// <summary>只有独立预览窗启用钉住按钮；本地搜索的内嵌预览保持原样。</summary>
@@ -73,7 +83,7 @@ public sealed class OfficePreviewPane : UserControl
         BackColor = UiTheme.Card;
         ForeColor = UiTheme.TextPrimary;
         Margin = Padding.Empty;
-        _title.Font = UiTheme.CreateFont(9.5f, FontStyle.Bold);
+        _title.Font = UiTheme.CreateWindowTitleFont();
         _title.MouseDown += (sender, e) => TitleDragRequested?.Invoke(sender, e);
         foreach (var button in new[] { _copy, _copyAll, _open })
         {
@@ -82,21 +92,35 @@ public sealed class OfficePreviewPane : UserControl
             button.AutoSize = false;
         }
         _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (var i = 0; i < 6; i++) _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        for (var i = 0; i < 8; i++) _toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         _toolbar.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         _toolbar.Controls.Add(_back, 0, 0);
-        _toolbar.Controls.Add(_title, 1, 0);
-        _toolbar.Controls.Add(_copy, 2, 0);
-        _toolbar.Controls.Add(_copyAll, 3, 0);
-        _toolbar.Controls.Add(_open, 4, 0);
-        _toolbar.Controls.Add(_pin, 5, 0);
-        _toolbar.Controls.Add(_maximize, 6, 0);
-        _toolbar.Controls.Add(_close, 7, 0);
-        _back.BackColor = _pin.BackColor = _maximize.BackColor = _close.BackColor = UiTheme.Card;
-        _back.Dock = _pin.Dock = _maximize.Dock = _close.Dock = DockStyle.Fill;
+        _toolbar.Controls.Add(_prev, 1, 0);
+        _toolbar.Controls.Add(_next, 2, 0);
+        _toolbar.Controls.Add(_title, 3, 0);
+        _toolbar.Controls.Add(_copy, 4, 0);
+        _toolbar.Controls.Add(_copyAll, 5, 0);
+        _toolbar.Controls.Add(_copyFile, 6, 0);
+        _toolbar.Controls.Add(_open, 7, 0);
+        _toolbar.Controls.Add(_detach, 8, 0);
+        _toolbar.Controls.Add(_pin, 9, 0);
+        _toolbar.Controls.Add(_maximize, 10, 0);
+        _toolbar.Controls.Add(_close, 11, 0);
+        _back.BackColor = _prev.BackColor = _next.BackColor = _copyFile.BackColor = _detach.BackColor = _pin.BackColor = _maximize.BackColor = _close.BackColor = UiTheme.Card;
+        _back.Dock = _prev.Dock = _next.Dock = _copyFile.Dock = _detach.Dock = _pin.Dock = _maximize.Dock = _close.Dock = DockStyle.Fill;
         _back.Click += (_, _) => BackRequested?.Invoke(this, EventArgs.Empty);
         _toolTips.SetToolTip(_back, _back.AccessibleName);
+        _prev.Click += (_, _) => NavigatePreviousRequested?.Invoke(this, EventArgs.Empty);
+        _toolTips.SetToolTip(_prev, _prev.AccessibleName);
+        _next.Click += (_, _) => NavigateNextRequested?.Invoke(this, EventArgs.Empty);
+        _toolTips.SetToolTip(_next, _next.AccessibleName);
+        _copyFile.Click += async (_, _) => await CopyCurrentFileAsync();
+        _toolTips.SetToolTip(_copyFile, "复制文件到剪贴板（Ctrl+Shift+C，可直接粘贴发送）");
+        _detach.Click += (_, _) => DetachRequested?.Invoke(this, EventArgs.Empty);
+        _toolTips.SetToolTip(_detach, _detach.AccessibleName);
         _pin.Click += (_, _) => TogglePin();
         _maximize.Click += (_, _) => MaximizeRequested?.Invoke(this, EventArgs.Empty);
         _toolTips.SetToolTip(_maximize, _maximize.AccessibleName);
@@ -124,10 +148,10 @@ public sealed class OfficePreviewPane : UserControl
         try
         {
             int S(int value) => (int)Math.Round(value * DeviceDpi / 96d);
-            var compact = _standalone;
-            var buttonHeight = S(compact ? 27 : 36);
+            var compact = _standalone || _embedded;
+            var buttonHeight = S(compact ? UiTheme.TitleButtonHeight : 36);
             _layout.RowStyles[0].Height = _path == null ? 0 : S(compact ? 30 : 40);
-            var inset = _standalone ? S(6) : 0;
+            var inset = compact ? S(6) : 0;
             _toolbar.Margin = new Padding(inset, 0, inset, S(compact ? 3 : 4));
             foreach (var button in new[] { _copy, _copyAll, _open })
             {
@@ -135,11 +159,17 @@ public sealed class OfficePreviewPane : UserControl
                 button.Size = new Size(TextRenderer.MeasureText(button.Text, button.Font).Width + S(compact ? 14 : 20), buttonHeight);
                 button.Margin = new Padding(S(compact ? 3 : 8), 0, 0, 0);
             }
-            _back.MinimumSize = _pin.MinimumSize = _maximize.MinimumSize = _close.MinimumSize = Size.Empty;
-            _back.Size = _pin.Size = _maximize.Size = _close.Size = new Size(S(29), buttonHeight);
-            _back.Margin = new Padding(0, 0, S(4), 0);
-            _pin.Margin = new Padding(S(4), 0, 0, 0);
-            _maximize.Margin = _close.Margin = new Padding(S(2), 0, 0, 0);
+            foreach (var iconButton in new[] { _back, _prev, _next, _copyFile, _detach, _pin, _maximize, _close })
+            {
+                iconButton.MinimumSize = Size.Empty;
+                iconButton.Size = new Size(S(UiTheme.TitleButtonWidth), buttonHeight);
+            }
+            _back.Margin = new Padding(0, 0, S(2), 0);
+            _prev.Margin = new Padding(0, 0, S(UiTheme.TitleButtonGap), 0);
+            _next.Margin = new Padding(0, 0, S(4), 0);
+            _copyFile.Margin = new Padding(S(compact ? 3 : 6), 0, 0, 0);
+            _detach.Margin = _pin.Margin = new Padding(S(4), 0, 0, 0);
+            _maximize.Margin = _close.Margin = new Padding(S(UiTheme.TitleButtonGap), 0, 0, 0);
         }
         finally { _sizingHeader = false; }
     }
@@ -159,7 +189,12 @@ public sealed class OfficePreviewPane : UserControl
         _back.AccessibleName = backLabel;
         _toolTips.SetToolTip(_back, backLabel);
         _standalone = true;
+        _embedded = false;
         _back.Visible = _pin.Visible = _maximize.Visible = _close.Visible = true;
+        _detach.Visible = false;
+        _prev.Visible = _next.Visible = _showNavButtons;
+        _close.AccessibleName = "关闭预览";
+        _toolTips.SetToolTip(_close, _close.AccessibleName);
         _title.Cursor = Cursors.SizeAll;
         _title.ForeColor = UiTheme.TextPrimary;
         foreach (var button in new[] { _copy, _copyAll, _open })
@@ -168,6 +203,33 @@ public sealed class OfficePreviewPane : UserControl
             button.FlatAppearance.MouseOverBackColor = UiTheme.SelectionFill;
         }
         ApplyHeaderMetrics();
+    }
+
+    internal void UseEmbeddedToolbar()
+    {
+        _standalone = false;
+        _embedded = true;
+        _back.Visible = _pin.Visible = _maximize.Visible = false;
+        _detach.Visible = _close.Visible = true;
+        _prev.Visible = _next.Visible = _showNavButtons;
+        _close.AccessibleName = "收起预览（Esc）";
+        _toolTips.SetToolTip(_close, _close.AccessibleName);
+        _title.Cursor = Cursors.Default;
+        _title.ForeColor = UiTheme.TextPrimary;
+        foreach (var button in new[] { _copy, _copyAll, _open })
+        {
+            button.ForeColor = UiTheme.TextSecondary;
+            button.FlatAppearance.MouseOverBackColor = UiTheme.SelectionFill;
+        }
+        ApplyHeaderMetrics();
+    }
+
+    internal void SetNavigationState(bool visible, bool canPrevious, bool canNext)
+    {
+        _showNavButtons = visible;
+        _prev.Visible = _next.Visible = visible;
+        _prev.Enabled = canPrevious;
+        _next.Enabled = canNext;
     }
 
     private void TogglePin()
@@ -247,7 +309,7 @@ public sealed class OfficePreviewPane : UserControl
         {
             if (IsDisposed) return;
             _revision++; _readCts?.Cancel(); _document = null; _path = null;
-            _ready = false; _copy.Enabled = _copyAll.Enabled = false;
+            _ready = false; _viewerHosted = false; _copy.Enabled = _copyAll.Enabled = false;
             ShowMessage("预览进程已退出，请重新单击文件重试。");
             // Recreate only after a browser failure, never for ordinary file switches.
             _web?.Dispose(); _web = null; _initialize = null;
@@ -272,6 +334,24 @@ public sealed class OfficePreviewPane : UserControl
                 e.SuppressKeyPress = true;
                 BeginInvoke(() => EscapeRequested?.Invoke(this, EventArgs.Empty));
             }
+            else if (e.Control && e.Shift && e.KeyCode == Keys.C)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                BeginInvoke(() => _ = CopyCurrentFileAsync());
+            }
+            else if (e.Alt && e.KeyCode == Keys.Up)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                BeginInvoke(() => NavigatePreviousRequested?.Invoke(this, EventArgs.Empty));
+            }
+            else if (e.Alt && e.KeyCode == Keys.Down)
+            {
+                e.Handled = true;
+                e.SuppressKeyPress = true;
+                BeginInvoke(() => NavigateNextRequested?.Invoke(this, EventArgs.Empty));
+            }
         };
     }
 
@@ -290,9 +370,9 @@ public sealed class OfficePreviewPane : UserControl
         var text = message ?? "选择文件预览";
         if (_path == null && !_open.Enabled && _message.Text == text) return;
         CancelDocument();
-        _open.Enabled = false;
+        _open.Enabled = _copyFile.Enabled = false;
         _title.Text = "";
-        _title.Visible = _toolbar.Visible = _copy.Visible = _copyAll.Visible = false;
+        _title.Visible = _toolbar.Visible = _copy.Visible = _copyAll.Visible = _copyFile.Visible = false;
         ApplyHeaderMetrics();
         _body.Margin = Padding.Empty;
         _toolTips.SetToolTip(_title, "");
@@ -303,7 +383,15 @@ public sealed class OfficePreviewPane : UserControl
 
     private void UnloadViewer()
     {
-        if (_allowedNavigation != null && _allowedNavigation != "about:blank" && _web?.CoreWebView2 != null)
+        if (_web?.CoreWebView2 == null) return;
+        if (_viewerHosted)
+        {
+            // Keep the viewer document and loaded JS renderers warm for instant re-preview.
+            try { _web.CoreWebView2.PostWebMessageAsJson("""{"type":"clear"}"""); }
+            catch { _viewerHosted = false; }
+            return;
+        }
+        if (_allowedNavigation != null && _allowedNavigation != "about:blank")
             Navigate("about:blank");
     }
 
@@ -327,9 +415,9 @@ public sealed class OfficePreviewPane : UserControl
         _toolbar.SuspendLayout();
         try
         {
-            _open.Enabled = true;
+            _open.Enabled = _copyFile.Enabled = true;
             _title.Text = Path.GetFileName(path);
-            _title.Visible = _toolbar.Visible = true;
+            _title.Visible = _toolbar.Visible = _copyFile.Visible = true;
             _copy.Visible = supported && kind != "pdf";
             _copyAll.Visible = supported && kind != "pdf" && !isImage;
             _copy.Text = isImage ? "复制图片" : "复制选中";
@@ -372,9 +460,18 @@ public sealed class OfficePreviewPane : UserControl
             // asynchronous and the controller can still be painting the previous file.
             _message.BringToFront();
             _web!.Visible = true;
-            var fit = _standalone;
-            Navigate(isPdf ? Origin + document.ResourcePath + (fit ? "#view=FitH" : "")
-                : $"{Origin}{AssetRoot}index.html?token={document.Token}&kind={document.Kind}{(fit ? "&standalone=1" : "")}");
+            var fit = _standalone || _embedded;
+            if (!isPdf && _viewerHosted && _web.CoreWebView2 != null)
+            {
+                var payload = JsonSerializer.Serialize(new { type = "load", token = document.Token, kind = document.Kind, standalone = fit });
+                _web.CoreWebView2.PostWebMessageAsJson(payload);
+            }
+            else
+            {
+                _viewerHosted = false;
+                Navigate(isPdf ? Origin + document.ResourcePath + (fit ? "#view=FitH" : "")
+                    : $"{Origin}{AssetRoot}index.html?token={document.Token}&kind={document.Kind}{(fit ? "&standalone=1" : "")}");
+            }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -529,11 +626,17 @@ public sealed class OfficePreviewPane : UserControl
         {
             using var message = JsonDocument.Parse(e.WebMessageAsJson);
             var root = message.RootElement;
+            var msgType = root.GetProperty("type").GetString();
+            if (msgType == "escape") { EscapeRequested?.Invoke(this, EventArgs.Empty); return; }
+            if (msgType == "copyFile") { _ = CopyCurrentFileAsync(); return; }
+            if (msgType == "prev") { NavigatePreviousRequested?.Invoke(this, EventArgs.Empty); return; }
+            if (msgType == "next") { NavigateNextRequested?.Invoke(this, EventArgs.Empty); return; }
             if (root.GetProperty("token").GetString() != _document.Token) return;
             var text = root.GetProperty("text").GetString() ?? "";
-            switch (root.GetProperty("type").GetString())
+            switch (msgType)
             {
                 case "ready":
+                    _viewerHosted = _document.Kind != "pdf";
                     _ready = true; _copy.Enabled = _copyAll.Enabled = true;
                     _hint.Text = _document.IsImage ? "点击图片切换原始大小" : "";
                     if (_document.IsImage && root.TryGetProperty("width", out var width) && width.TryGetInt32(out var w)
@@ -553,12 +656,36 @@ public sealed class OfficePreviewPane : UserControl
                     }
                     break;
                 case "hint": _hint.Text = text; break;
-                case "error": _ready = false; _copy.Enabled = _copyAll.Enabled = false; ShowMessage(text); break;
-                case "escape": EscapeRequested?.Invoke(this, EventArgs.Empty); break;
+                case "error": _viewerHosted = _document.Kind != "pdf"; _ready = false; _copy.Enabled = _copyAll.Enabled = false; ShowMessage(text); break;
             }
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or FormatException or ArgumentException or System.Runtime.InteropServices.ExternalException)
         { _hint.Text = "复制未完成，请重试。"; }
+    }
+
+    internal async Task CopyCurrentFileAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_path) || !File.Exists(_path)) return;
+        var path = _path;
+        var revision = ++_copyRevision;
+        var data = new DataObject();
+        var files = new System.Collections.Specialized.StringCollection { path };
+        data.SetFileDropList(files);
+        for (var attempt = 0; attempt < 6; attempt++)
+        {
+            if (IsDisposed || !string.Equals(_path, path, StringComparison.OrdinalIgnoreCase) || revision != _copyRevision) return;
+            try
+            {
+                Clipboard.SetDataObject(data, true, 0, 0);
+                _hint.Text = "已复制文件，可直接 Ctrl+V 发送";
+                return;
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                if (attempt == 5) _hint.Text = "剪贴板正忙，请再试一次。";
+                else await Task.Delay(40 * (attempt + 1));
+            }
+        }
     }
 
     private async Task CopyDataAsync(object data, string token)

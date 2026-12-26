@@ -9,8 +9,45 @@ using System.Runtime.InteropServices;
 public static class FormStyler
 {
     public const int StandardCornerRadius = 10;
+    internal const int ControlCornerRadius = 6;
     private const int DwmWindowCornerPreferenceAttribute = 33;
     private const int DwmTransitionsForceDisabled = 3;
+
+    internal static void ApplyPopupFrame(Form form)
+    {
+        ApplyDialog(form);
+        form.Paint += (_, e) =>
+        {
+            if (form.WindowState != FormWindowState.Normal) return;
+            DrawRoundedSurface(e.Graphics, form, StandardCornerRadius, Color.Empty, UiTheme.Border);
+        };
+    }
+
+    internal static void DrawRoundedSurface(Graphics graphics, Control control, int logicalRadius,
+        Color fill, Color border)
+    {
+        var rect = new Rectangle(0, 0, control.ClientSize.Width - 1, control.ClientSize.Height - 1);
+        var radius = Math.Min(UiScaleHelper.Scale(control, logicalRadius), Math.Min(rect.Width, rect.Height) / 2);
+        if (radius <= 0) return;
+        using var path = CreateRoundedPath(rect, radius);
+        var smoothing = graphics.SmoothingMode;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        if (!fill.IsEmpty)
+        {
+            using var brush = new SolidBrush(fill);
+            graphics.FillPath(brush, path);
+        }
+        using var pen = new Pen(border);
+        graphics.DrawPath(pen, path);
+        graphics.SmoothingMode = smoothing;
+    }
+
+    internal static void ApplyDialog(Form form)
+    {
+        form.BackColor = UiTheme.Card;
+        form.ForeColor = UiTheme.TextPrimary;
+        ApplyRounded(form);
+    }
 
     public static void ApplyRounded(Form form, int logicalCornerRadius = StandardCornerRadius)
     {
@@ -64,13 +101,13 @@ public static class FormStyler
             UiScaleHelper.Scale(form, logicalCornerRadius),
             Math.Min(form.Width, form.Height) / 2);
 
-        if (radius <= 0)
+        if (radius <= 0 || form.WindowState == FormWindowState.Maximized)
         {
             ClearRegion(form);
             return;
         }
 
-        using var path = CreateRoundedPath(form.ClientRectangle, radius);
+        using var path = CreateRoundedPath(new Rectangle(Point.Empty, form.Size), radius);
         SetRegion(form, new Region(path));
     }
 

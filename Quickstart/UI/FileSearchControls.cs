@@ -103,8 +103,9 @@ internal sealed class FileSearchField : Panel
         base.OnPaint(e);
         if (!_grip)
         {
-            using var border = new Pen(_input.Focused ? UiTheme.Accent : UiTheme.BorderSubtle);
-            e.Graphics.DrawRectangle(border, 0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1));
+            e.Graphics.Clear(Parent?.BackColor ?? UiTheme.Card);
+            FormStyler.DrawRoundedSurface(e.Graphics, this, FormStyler.ControlCornerRadius,
+                BackColor, _input.Focused ? UiTheme.Accent : UiTheme.Border);
         }
         if (!_search) return;
         var scale = DeviceDpi / 96f;
@@ -124,33 +125,34 @@ internal sealed class FileSearchField : Panel
     }
 }
 
-internal sealed class FileSearchComboBox : ComboBox
+internal sealed class FileSearchToggle : CheckBox
 {
-    public FileSearchComboBox()
+    private bool _hovered;
+    public FileSearchToggle()
     {
-        DropDownStyle = ComboBoxStyle.DropDownList;
+        DoubleBuffered = true;
+        Appearance = Appearance.Button;
         FlatStyle = FlatStyle.Flat;
-        DrawMode = DrawMode.OwnerDrawFixed;
-        BackColor = UiTheme.Card;
-        ForeColor = UiTheme.TextPrimary;
-        IntegralHeight = false;
+        TextAlign = ContentAlignment.MiddleCenter;
+        UseVisualStyleBackColor = false;
     }
 
-    protected override void OnDrawItem(DrawItemEventArgs e)
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hovered = true; Invalidate(); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hovered = false; Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e)
     {
-        if (e.Index < 0) return;
-        var selected = (e.State & DrawItemState.Selected) != 0 && (e.State & DrawItemState.ComboBoxEdit) == 0;
-        using var background = new SolidBrush(selected ? UiTheme.SelectionFill : BackColor);
-        e.Graphics.FillRectangle(background, e.Bounds);
-        var bounds = Rectangle.Inflate(e.Bounds, -(int)Math.Round(8 * DeviceDpi / 96d), 0);
-        TextRenderer.DrawText(e.Graphics, GetItemText(Items[e.Index]), Font, bounds,
-            selected ? UiTheme.AccentText : ForeColor,
-            TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        if ((e.State & DrawItemState.Focus) != 0) e.DrawFocusRectangle();
+        e.Graphics.Clear(Parent?.BackColor ?? UiTheme.Card);
+        var fill = Checked ? UiTheme.SelectionFill : _hovered && Enabled ? UiTheme.HoverFill : UiTheme.Card;
+        var edge = Focused && ShowFocusCues ? UiTheme.Accent : Checked || _hovered ? UiTheme.AccentMuted : UiTheme.Border;
+        FormStyler.DrawRoundedSurface(e.Graphics, this, FormStyler.ControlCornerRadius, fill, edge);
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle,
+            !Enabled ? UiTheme.TextDisabled : Checked ? UiTheme.AccentText : UiTheme.TextSecondary,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
     }
 }
 
-internal enum FileSearchGlyph { Back, Up, Maximize, Restore, Close, Pin }
+internal enum FileSearchGlyph { Back, Up, Maximize, Restore, Close, Pin, Settings, Previous, Next, PopOut, ExternalOpen, Folders, CopyFile }
 
 /// <summary>Small vector buttons retain native Button keyboard and accessibility behavior.</summary>
 internal sealed class FileSearchIconButton : Button
@@ -166,7 +168,7 @@ internal sealed class FileSearchIconButton : Button
         AccessibleName = name;
         Text = "";
         DoubleBuffered = true;
-        UiTheme.StyleFlatButton(this, UiTheme.Surface);
+        UiTheme.StyleFlatButton(this, UiTheme.Card);
     }
 
     protected override void OnMouseEnter(EventArgs e) { _hovered = true; Invalidate(); base.OnMouseEnter(e); }
@@ -179,13 +181,18 @@ internal sealed class FileSearchIconButton : Button
     protected override void OnPaint(PaintEventArgs e)
     {
         var background = _pressed ? UiTheme.ButtonPressedFill : _hovered ? UiTheme.ButtonHoverFill : BackColor;
-        e.Graphics.Clear(background);
+        e.Graphics.Clear(Parent?.BackColor ?? UiTheme.Card);
+        if (background != UiTheme.Card)
+            FormStyler.DrawRoundedSurface(e.Graphics, this, FormStyler.ControlCornerRadius, background, background);
         e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
         var scale = DeviceDpi / 96f;
         var x = Width / 2f;
         var y = Height / 2f;
         var d = 5 * scale;
         using var pen = new Pen(Enabled ? UiTheme.TextSecondary : UiTheme.TextDisabled, 1.5f * scale);
+        pen.StartCap = LineCap.Round;
+        pen.EndCap = LineCap.Round;
+        pen.LineJoin = LineJoin.Round;
         switch (Glyph)
         {
             case FileSearchGlyph.Pin:
@@ -200,6 +207,53 @@ internal sealed class FileSearchIconButton : Button
             case FileSearchGlyph.Up:
                 e.Graphics.DrawLines(pen, new PointF[] { new(x - d, y), new(x, y - d), new(x + d, y) });
                 e.Graphics.DrawLine(pen, x, y - d, x, y + d);
+                break;
+            case FileSearchGlyph.Previous:
+                e.Graphics.DrawLines(pen, new PointF[] { new(x - d * 0.85f, y + d * 0.35f), new(x, y - d * 0.55f), new(x + d * 0.85f, y + d * 0.35f) });
+                break;
+            case FileSearchGlyph.Next:
+                e.Graphics.DrawLines(pen, new PointF[] { new(x - d * 0.85f, y - d * 0.35f), new(x, y + d * 0.55f), new(x + d * 0.85f, y - d * 0.35f) });
+                break;
+            case FileSearchGlyph.PopOut:
+            case FileSearchGlyph.ExternalOpen:
+                e.Graphics.DrawLines(pen, new PointF[] { new(x + d * 0.1f, y - d), new(x - d, y - d), new(x - d, y + d), new(x + d, y + d), new(x + d, y - d * 0.1f) });
+                e.Graphics.DrawLine(pen, x - d * 0.15f, y + d * 0.15f, x + d, y - d);
+                e.Graphics.DrawLines(pen, new PointF[] { new(x + d * 0.35f, y - d), new(x + d, y - d), new(x + d, y - d * 0.35f) });
+                break;
+            case FileSearchGlyph.Folders:
+                e.Graphics.DrawPolygon(pen, new PointF[]
+                {
+                    new(x - d * 1.1f, y - d * 0.75f),
+                    new(x - d * 0.25f, y - d * 0.75f),
+                    new(x, y - d * 0.4f),
+                    new(x + d * 1.1f, y - d * 0.4f),
+                    new(x + d * 1.1f, y + d * 0.85f),
+                    new(x - d * 1.1f, y + d * 0.85f)
+                });
+                break;
+            case FileSearchGlyph.Settings:
+                var innerR = d * 0.48f;
+                var outerR = d * 1.05f;
+                e.Graphics.DrawEllipse(pen, x - innerR, y - innerR, innerR * 2, innerR * 2);
+                for (var i = 0; i < 6; i++)
+                {
+                    var rad = i * MathF.PI / 3f;
+                    var cos = MathF.Cos(rad);
+                    var sin = MathF.Sin(rad);
+                    e.Graphics.DrawLine(pen, x + cos * (innerR + scale * 0.7f), y + sin * (innerR + scale * 0.7f),
+                        x + cos * outerR, y + sin * outerR);
+                }
+                break;
+            case FileSearchGlyph.CopyFile:
+                e.Graphics.DrawRectangle(pen, x - d * 0.85f, y - d * 0.45f, d * 1.25f, d * 1.45f);
+                e.Graphics.DrawLines(pen, new PointF[]
+                {
+                    new(x - d * 0.35f, y - d * 0.45f),
+                    new(x - d * 0.35f, y - d * 0.95f),
+                    new(x + d * 0.9f, y - d * 0.95f),
+                    new(x + d * 0.9f, y + d * 0.55f),
+                    new(x + d * 0.4f, y + d * 0.55f)
+                });
                 break;
             case FileSearchGlyph.Close:
                 e.Graphics.DrawLine(pen, x - d, y - d, x + d, y + d);

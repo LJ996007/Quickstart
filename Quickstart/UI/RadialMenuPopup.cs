@@ -62,13 +62,13 @@ internal sealed class RadialMenuPopup : Form
     ];
 
     // 平面 UI 色板：无阴影，靠细线与轻填充分层
-    private static readonly Color HubFill = Color.FromArgb(255, 255, 255);
+    private static readonly Color HubFill = UiTheme.Card;
     private static readonly Color HubRing = UiTheme.Accent;
     private static readonly Color Accent = UiTheme.Accent;
     private static readonly Color AccentSoft = UiTheme.SelectionFill;
     private static readonly Color AccentMuted = UiTheme.AccentMuted;
-    private static readonly Color SegmentFill = Color.FromArgb(252, 253, 255);
-    private static readonly Color SegmentBorder = Color.FromArgb(222, 228, 236);
+    private static readonly Color SegmentFill = UiTheme.Card;
+    private static readonly Color SegmentBorder = UiTheme.Border;
     private static readonly Color SegmentDivider = UiTheme.Divider;
     private static readonly Color SegmentText = UiTheme.TextPrimary;
     private static readonly Color SegmentCount = UiTheme.TextMuted;
@@ -81,14 +81,14 @@ internal sealed class RadialMenuPopup : Form
     private static readonly Color RowBorderHot = UiTheme.Accent;
     private static readonly Color TitleColor = UiTheme.TextPrimary;
     private static readonly Color SubColor = UiTheme.TextMuted;
-    private static readonly Color HintColor = Color.FromArgb(148, 154, 164);
-    private static readonly Color ListPanelFill = UiTheme.Surface;
+    private static readonly Color HintColor = UiTheme.TextMuted;
+    private static readonly Color ListPanelFill = UiTheme.Card;
     private static readonly Color ListPanelBorder = UiTheme.Border;
     private static readonly Color ScrollTrack = UiTheme.BorderSubtle;
     private static readonly Color ScrollThumb = Color.FromArgb(160, 170, 185);
-    private static readonly Color GroupRingFill = Color.FromArgb(246, 249, 253);
-    private static readonly Color GroupRingBorder = Color.FromArgb(214, 222, 232);
-    private static readonly Color GroupText = Color.FromArgb(70, 78, 92);
+    private static readonly Color GroupRingFill = UiTheme.SurfaceAlt;
+    private static readonly Color GroupRingBorder = UiTheme.Border;
+    private static readonly Color GroupText = UiTheme.TextSecondary;
     private static readonly Color GroupTextHot = UiTheme.AccentText;
 
     /// <summary>右侧列表可视行数（面板高度固定）；超出可用滚轮上下滑动。</summary>
@@ -146,12 +146,15 @@ internal sealed class RadialMenuPopup : Form
 
     private Image? _webPlaceholder;
     private int _cachedGlyphSize;
+    private readonly ContextMenuStrip _contextMenu = new();
     private RadialFolderBrowserPopup? _folderBrowser;
     private TabKind? _activeTab;
     private TabKind? _hoverTab;
     private string _activeGroup = EntryQueries.AllGroupsLabel;
     private string? _hoverGroup;
     private int _hoverItemIndex = -1;
+    private bool _hoverExternalAction;
+    private bool _hoverHub;
     private long _animStartTick;
     private bool _animating;
     private PointF _center;
@@ -210,6 +213,8 @@ internal sealed class RadialMenuPopup : Form
 
         _animTimer = new System.Windows.Forms.Timer { Interval = AnimFrameMs };
         _animTimer.Tick += (_, _) => OnAnimTick();
+        UiTheme.StyleMenu(_contextMenu);
+        _contextMenu.Closed += (_, _) => _suppressAutoHide = false;
 
         ApplyContentSize();
         _center = ComputeWheelCenter();
@@ -351,6 +356,8 @@ internal sealed class RadialMenuPopup : Form
         // 松手瞬间清掉悬停高亮，并把分组外环锁回当前标签。
         // 即使悬停状态刚好无需清理，也要重建一次：切换模式本身会改变外环焦点规则。
         _hoverItemIndex = -1;
+        _hoverExternalAction = false;
+        _hoverHub = false;
         _hoverTab = _activeTab;
         _hoverGroup = null;
         RebuildGroupSlots();
@@ -429,11 +436,24 @@ internal sealed class RadialMenuPopup : Form
         base.OnKeyDown(e);
     }
 
+    protected override void OnKeyPress(KeyPressEventArgs e)
+    {
+        if (!_gestureMode && !char.IsControl(e.KeyChar) && e.KeyChar != ' ')
+        {
+            e.Handled = true;
+            Hide();
+            ShowFileSearch?.Invoke(e.KeyChar.ToString());
+            return;
+        }
+        base.OnKeyPress(e);
+    }
+
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         if (keyData == (Keys.Control | Keys.F))
         {
-            ShowFileSearch?.Invoke();
+            Hide();
+            ShowFileSearch?.Invoke("");
             return true;
         }
         if (keyData == Keys.Escape)
@@ -441,11 +461,51 @@ internal sealed class RadialMenuPopup : Form
             Hide();
             return true;
         }
+        if (!_gestureMode && _items.Count > 0)
+        {
+            if (keyData == Keys.Down)
+            {
+                MoveKeyboardItem(1);
+                return true;
+            }
+            if (keyData == Keys.Up)
+            {
+                MoveKeyboardItem(-1);
+                return true;
+            }
+            if (keyData == Keys.Enter && _hoverItemIndex >= 0 && _hoverItemIndex < _items.Count)
+            {
+                TriggerItemPrimary(_items[_hoverItemIndex]);
+                return true;
+            }
+            if (keyData == (Keys.Control | Keys.Enter) && _hoverItemIndex >= 0 && _hoverItemIndex < _items.Count)
+            {
+                ExecutePayload(_items[_hoverItemIndex].Payload);
+                Hide();
+                return true;
+            }
+        }
 
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
-    public event Action? ShowFileSearch;
+    private void MoveKeyboardItem(int delta)
+    {
+        if (_items.Count == 0) return;
+        var next = _hoverItemIndex < 0
+            ? (delta > 0 ? _scrollIndex : Math.Min(_items.Count - 1, _scrollIndex + _visibleItemCapacity - 1))
+            : Math.Clamp(_hoverItemIndex + delta, 0, _items.Count - 1);
+        _hoverItemIndex = next;
+        _hoverExternalAction = false;
+        if (next < _scrollIndex)
+            TryScrollList(next - _scrollIndex);
+        else if (next >= _scrollIndex + _visibleItemCapacity)
+            TryScrollList(next - (_scrollIndex + _visibleItemCapacity) + 1);
+        else
+            RequestRender();
+    }
+
+    public event Action<string>? ShowFileSearch;
     public IntPtr SourceWindow => _deliveryTargetWindow;
 
     public void HidePanels()
@@ -454,28 +514,44 @@ internal sealed class RadialMenuPopup : Form
         if (Visible) Hide();
     }
 
+    internal Task WarmPreviewIfPreviouslyUsedAsync()
+    {
+        EnsureFolderBrowser();
+        return _folderBrowser!.WarmPreviewIfPreviouslyUsedAsync();
+    }
+
+    private void EnsureFolderBrowser()
+    {
+        if (_folderBrowser != null && !_folderBrowser.IsDisposed) return;
+        _folderBrowser = new RadialFolderBrowserPopup(_configManager);
+        _folderBrowser.ReturnToWheel += () =>
+        {
+            if (IsDisposed) return;
+            RenderLayered(fast: false);
+            Show();
+            EnterInteractiveMode();
+        };
+        _folderBrowser.OpenItem += item => ExecuteEntry(new QuickEntry
+        {
+            Name = item.Name, Path = item.FullPath,
+            Type = item.IsFolder ? EntryType.Folder : EntryType.File
+        });
+    }
+
     private void BrowseFolder(string folder, string title)
     {
-        if (_folderBrowser == null)
-        {
-            _folderBrowser = new RadialFolderBrowserPopup(_configManager);
-            _folderBrowser.ReturnToWheel += () =>
-            {
-                if (IsDisposed) return;
-                RenderLayered(fast: false);
-                Show();
-                EnterInteractiveMode();
-            };
-            _folderBrowser.OpenItem += item => ExecuteEntry(new QuickEntry
-            {
-                Name = item.Name, Path = item.FullPath,
-                Type = item.IsFolder ? EntryType.Folder : EntryType.File
-            });
-        }
-
+        EnsureFolderBrowser();
         var anchor = RectangleToScreen(Rectangle.Round(_listPanelBounds));
         Hide();
-        _folderBrowser.ShowFolder(folder, title, anchor);
+        _folderBrowser!.ShowFolder(folder, title, anchor);
+    }
+
+    private void BrowseFile(string filePath)
+    {
+        EnsureFolderBrowser();
+        var anchor = RectangleToScreen(Rectangle.Round(_listPanelBounds));
+        Hide();
+        _folderBrowser!.ShowFileInFolder(filePath, anchor);
     }
 
     private static string? FolderForItem(ItemSlot item) => item.Payload switch
@@ -485,10 +561,43 @@ internal sealed class RadialMenuPopup : Form
         _ => null
     };
 
-    private RectangleF FolderArrowBounds(RectangleF row)
+    private static string? PreviewableFileForItem(ItemSlot item)
     {
-        var width = Math.Min(S(96), row.Width * .38f);
-        return new RectangleF(row.Right - width, row.Top, width, row.Height);
+        var path = item.Payload switch
+        {
+            QuickEntry { Type: EntryType.File } entry when !string.IsNullOrWhiteSpace(entry.Path) => entry.Path,
+            WindowsRecentItem { IsDirectory: false } recent when !string.IsNullOrWhiteSpace(recent.DisplayPath) => recent.DisplayPath,
+            _ => null
+        };
+        return !string.IsNullOrEmpty(path) && OfficePreviewDocument.IsSupported(path) && File.Exists(path) ? path : null;
+    }
+
+    private static bool SupportsInlinePreview(ItemSlot item)
+        => FolderForItem(item) != null || PreviewableFileForItem(item) != null;
+
+    /// <summary>行尾外部程序打开按钮热区（文件夹 / 可预览文件专用）。</summary>
+    private RectangleF ExternalActionBounds(RectangleF row)
+    {
+        var width = S(30);
+        var padY = S(4);
+        var padRight = S(4);
+        return new RectangleF(row.Right - width - padRight, row.Top + padY, width, Math.Max(1f, row.Height - padY * 2));
+    }
+
+    private void TriggerItemPrimary(ItemSlot item)
+    {
+        if (FolderForItem(item) is { } folder)
+        {
+            BrowseFolder(folder, item.Title);
+            return;
+        }
+        if (PreviewableFileForItem(item) is { } file)
+        {
+            BrowseFile(file);
+            return;
+        }
+        ExecutePayload(item.Payload);
+        Hide();
     }
 
     private void EnterGestureMode()
@@ -528,10 +637,19 @@ internal sealed class RadialMenuPopup : Form
 
         HitTest(e.Location, out var tab, out var group, out var itemIndex);
 
-        if (e.Button == MouseButtons.Right && itemIndex >= 0 && itemIndex < _items.Count
-            && _items[itemIndex].Payload is ClipboardHistoryItem history)
+        if (e.Button == MouseButtons.Right && itemIndex >= 0 && itemIndex < _items.Count)
         {
-            ShowHistoryContextMenu(history, e.Location);
+            var rightItem = _items[itemIndex];
+            if (rightItem.Payload is ClipboardHistoryItem history)
+            {
+                ShowHistoryContextMenu(history, e.Location);
+                return;
+            }
+            if (FolderForItem(rightItem) != null || rightItem.Payload is QuickEntry { Type: EntryType.File } or WindowsRecentItem)
+            {
+                ShowFileContextMenu(rightItem, e.Location);
+                return;
+            }
             return;
         }
         if (e.Button != MouseButtons.Left) return;
@@ -539,18 +657,31 @@ internal sealed class RadialMenuPopup : Form
         if (itemIndex >= 0 && itemIndex < _items.Count)
         {
             var item = _items[itemIndex];
-            if (FolderArrowBounds(item.TargetBounds).Contains(e.Location) && FolderForItem(item) is { } folder)
+            if (SupportsInlinePreview(item) && ExternalActionBounds(item.TargetBounds).Contains(e.Location))
             {
-                BrowseFolder(folder, item.Title);
+                ExecutePayload(item.Payload);
+                Hide();
                 return;
             }
-            ExecutePayload(item.Payload);
-            Hide();
+            TriggerItemPrimary(item);
             return;
         }
 
         if (IsOverHub(e.Location))
+        {
+            if (_folderBrowser is { HasLastSession: true })
+            {
+                var anchor = RectangleToScreen(Rectangle.Round(_listPanelBounds));
+                Hide();
+                _folderBrowser.ResumeLastSession(anchor);
+            }
+            else
+            {
+                Hide();
+                ShowFileSearch?.Invoke("");
+            }
             return;
+        }
 
         if (tab.HasValue)
         {
@@ -583,40 +714,76 @@ internal sealed class RadialMenuPopup : Form
 
     private void ShowHistoryContextMenu(ClipboardHistoryItem item, Point location)
     {
-        var menu = new ContextMenuStrip();
+        _contextMenu.Items.Clear();
         var target = _deliveryTargetWindow;
-        menu.Items.Add("复制", null, async (_, _) =>
+        _contextMenu.Items.Add("复制", null, async (_, _) =>
         {
             Hide();
             await DeliverHistoryAsync(item, target, paste: false);
         });
-        menu.Items.Add("粘贴到原窗口", null, async (_, _) =>
+        _contextMenu.Items.Add("粘贴到原窗口", null, async (_, _) =>
         {
             Hide();
             await DeliverHistoryAsync(item, target, paste: true);
         });
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("删除本条", null, (_, _) => _clipboardHistory?.Remove(item.Id));
-        _suppressAutoHide = true;
-        menu.Closed += (_, _) =>
+        _contextMenu.Items.Add(new ToolStripSeparator());
+        _contextMenu.Items.Add("删除本条", null, (_, _) => _clipboardHistory?.Remove(item.Id));
+        ShowManagedContextMenu(location);
+    }
+
+    private void ShowFileContextMenu(ItemSlot item, Point location)
+    {
+        _contextMenu.Items.Clear();
+        var folder = FolderForItem(item);
+        var previewFile = PreviewableFileForItem(item);
+        var path = folder ?? (item.Payload is QuickEntry q ? q.Path : item.Payload is WindowsRecentItem r ? r.DisplayPath : "");
+        if (folder != null)
         {
-            _suppressAutoHide = false;
-            // Dispose after ToolStrip finishes dispatching ItemClicked.
-            if (!IsDisposed && IsHandleCreated) BeginInvoke(() => menu.Dispose());
-            else menu.Dispose();
-        };
-        menu.Show(this, location);
+            _contextMenu.Items.Add("内置浏览目录", null, (_, _) => BrowseFolder(folder, item.Title));
+            _contextMenu.Items.Add("在外部文件管理器中打开", null, (_, _) => { ExecutePayload(item.Payload); Hide(); });
+        }
+        else
+        {
+            if (previewFile != null)
+                _contextMenu.Items.Add("预览文件", null, (_, _) => BrowseFile(previewFile));
+            _contextMenu.Items.Add("用默认程序打开", null, (_, _) => { ExecutePayload(item.Payload); Hide(); });
+            if (!string.IsNullOrWhiteSpace(path))
+                _contextMenu.Items.Add("打开所在位置", null, (_, _) =>
+                {
+                    ProcessLauncher.OpenFileManager(path, _configManager.Config.DefaultOpenWith, selectItem: true);
+                    Hide();
+                });
+        }
+        if (!string.IsNullOrWhiteSpace(path))
+        {
+            _contextMenu.Items.Add(new ToolStripSeparator());
+            _contextMenu.Items.Add("复制完整路径", null, (_, _) => { try { Clipboard.SetText(path); } catch { } });
+        }
+        ShowManagedContextMenu(location);
+    }
+
+    private void ShowManagedContextMenu(Point location)
+    {
+        _suppressAutoHide = true;
+        _contextMenu.Show(this, location);
     }
 
     private void ApplyPointerAtClientPoint(Point client)
     {
         HitTest(client, out var tab, out var group, out var itemIndex);
-        if (tab == _hoverTab && group == _hoverGroup && itemIndex == _hoverItemIndex)
+        var hoverHub = itemIndex < 0 && IsOverHub(client);
+        var hoverExternal = itemIndex >= 0 && itemIndex < _items.Count
+            && SupportsInlinePreview(_items[itemIndex])
+            && ExternalActionBounds(_items[itemIndex].TargetBounds).Contains(client);
+        if (tab == _hoverTab && group == _hoverGroup && itemIndex == _hoverItemIndex
+            && hoverExternal == _hoverExternalAction && hoverHub == _hoverHub)
             return;
 
         _hoverTab = tab;
         _hoverGroup = group;
         _hoverItemIndex = itemIndex;
+        _hoverExternalAction = hoverExternal;
+        _hoverHub = hoverHub;
         RequestRender();
     }
 
@@ -637,6 +804,7 @@ internal sealed class RadialMenuPopup : Form
     {
         if (disposing)
         {
+            _contextMenu.Dispose();
             _folderBrowser?.Dispose();
             if (_clipboardHistory != null) _clipboardHistory.Changed -= OnClipboardHistoryChanged;
             WindowsRecentItemsService.Changed -= OnRecentItemsChanged;
@@ -2148,16 +2316,16 @@ internal sealed class RadialMenuPopup : Form
         using (var path = new GraphicsPath())
         {
             path.AddEllipse(rect);
-            using var brush = new SolidBrush(HubFill);
+            using var brush = new SolidBrush(_hoverHub ? AccentSoft : HubFill);
             g.FillPath(brush, path);
 
             // 内圈细线 + 外圈强调环：扁平层次
-            using var borderPen = new Pen(SegmentBorder, Math.Max(1f, S(1.15f)));
+            using var borderPen = new Pen(_hoverHub ? Accent : SegmentBorder, Math.Max(1f, S(1.15f)));
             g.DrawPath(borderPen, path);
 
             var ringInset = S(3.5f);
             var ringRect = RectangleF.Inflate(rect, -ringInset, -ringInset);
-            using var ringPen = new Pen(AccentMuted, Math.Max(1.2f, S(1.5f)));
+            using var ringPen = new Pen(_hoverHub ? Accent : AccentMuted, Math.Max(1.2f, S(1.5f)));
             g.DrawEllipse(ringPen, ringRect);
         }
 
@@ -2170,13 +2338,14 @@ internal sealed class RadialMenuPopup : Form
             g.FillEllipse(dotBrush, dotCenter.X - dotR, dotCenter.Y - dotR, dotR * 2, dotR * 2);
         }
 
-        var title = _activeTab.HasValue ? GetTabLabel(_activeTab.Value) : "Quickstart";
-        var count = _activeTab.HasValue
-            ? $"{_tabs.FirstOrDefault(t => t.Kind == _activeTab.Value)?.Count ?? 0} 项"
-            : "";
+        var hasLast = _folderBrowser is { HasLastSession: true };
+        var title = _hoverHub ? (hasLast ? "上次目录" : "本地搜索")
+            : (_activeTab.HasValue ? GetTabLabel(_activeTab.Value) : "Quickstart");
+        var count = _hoverHub ? "点击续接"
+            : (_activeTab.HasValue ? $"{_tabs.FirstOrDefault(t => t.Kind == _activeTab.Value)?.Count ?? 0} 项" : "");
 
-        using var titleBrush = new SolidBrush(SegmentText);
-        using var countBrush = new SolidBrush(SegmentCount);
+        using var titleBrush = new SolidBrush(_hoverHub ? SegmentTextHot : SegmentText);
+        using var countBrush = new SolidBrush(_hoverHub ? Accent : SegmentCount);
         using var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
 
         if (string.IsNullOrEmpty(count))
@@ -2206,7 +2375,7 @@ internal sealed class RadialMenuPopup : Form
 
         var alpha = (int)(Math.Clamp(maxT, 0f, 1f) * 255);
 
-        using var path = CreateRoundRect(_listPanelBounds, S(12));
+        using var path = CreateRoundRect(_listPanelBounds, S(FormStyler.StandardCornerRadius));
         using (var brush = new SolidBrush(Color.FromArgb(Math.Min(255, alpha), ListPanelFill)))
             g.FillPath(brush, path);
         using (var pen = new Pen(Color.FromArgb(Math.Min(255, alpha), ListPanelBorder), Math.Max(1f, S(1f))))
@@ -2324,15 +2493,46 @@ internal sealed class RadialMenuPopup : Form
                 }
 
                 var textRight = bounds.Right - S(10);
-                if (FolderForItem(item) != null)
+                if (SupportsInlinePreview(item))
                 {
-                    // The larger click target overlaps the text area, so reserve only the space for the chevron.
-                    textRight = bounds.Right - S(30);
-                    var x = bounds.Right - S(15);
-                    var y = bounds.Top + bounds.Height / 2f;
-                    var size = S(4);
-                    using var arrowPen = new Pen(Color.FromArgb(alpha, hot ? UiTheme.AccentText : UiTheme.TextSecondary), S(1.5f));
-                    g.DrawLines(arrowPen, new PointF[] { new(x - size / 2, y - size), new(x + size / 2, y), new(x - size / 2, y + size) });
+                    var extRect = ExternalActionBounds(bounds);
+                    textRight = extRect.Left - S(4);
+                    var extHot = hot && _hoverExternalAction;
+                    if (extHot)
+                    {
+                        using var extPath = CreateRoundRect(extRect, S(6));
+                        using var extFill = new SolidBrush(Color.FromArgb(alpha, UiTheme.DropTargetFill));
+                        using var extBorder = new Pen(Color.FromArgb(alpha, UiTheme.Accent), Math.Max(1f, S(1f)));
+                        g.FillPath(extFill, extPath);
+                        g.DrawPath(extBorder, extPath);
+                    }
+                    else if (hot)
+                    {
+                        using var extPath = CreateRoundRect(extRect, S(6));
+                        using var extFill = new SolidBrush(Color.FromArgb(Math.Min(190, alpha), UiTheme.Card));
+                        using var extBorder = new Pen(Color.FromArgb(Math.Min(190, alpha), UiTheme.BorderSubtle), Math.Max(1f, S(1f)));
+                        g.FillPath(extFill, extPath);
+                        g.DrawPath(extBorder, extPath);
+                    }
+                    // 右侧清晰的外链图标（↗）：直接用外部程序打开；主区域默认浏览/预览。
+                    var cx = extRect.X + extRect.Width / 2f;
+                    var cy = extRect.Y + extRect.Height / 2f;
+                    var d = S(4.2f);
+                    var iconColor = extHot ? UiTheme.AccentText : hot ? UiTheme.TextSecondary : UiTheme.TextMuted;
+                    using var extPen = new Pen(Color.FromArgb(alpha, iconColor), S(1.35f))
+                    {
+                        StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round
+                    };
+                    g.DrawLines(extPen, new PointF[]
+                    {
+                        new(cx + d * 0.1f, cy - d), new(cx - d, cy - d),
+                        new(cx - d, cy + d), new(cx + d, cy + d), new(cx + d, cy - d * 0.1f)
+                    });
+                    g.DrawLine(extPen, cx - d * 0.15f, cy + d * 0.15f, cx + d, cy - d);
+                    g.DrawLines(extPen, new PointF[]
+                    {
+                        new(cx + d * 0.35f, cy - d), new(cx + d, cy - d), new(cx + d, cy - d * 0.35f)
+                    });
                 }
                 var textWidth = Math.Max(8f, textRight - contentLeft);
                 var titleRect = new RectangleF(contentLeft, bounds.Y + S(4), textWidth, bounds.Height * 0.48f);

@@ -154,7 +154,7 @@ static class Program
             if (radialMenuPopup == null || radialMenuPopup.IsDisposed)
             {
                 radialMenuPopup = new RadialMenuPopup(configManager, launcher, clipboardHistory);
-                radialMenuPopup.ShowFileSearch += () => ShowFileSearch(sourceWindow: radialMenuPopup.SourceWindow);
+                radialMenuPopup.ShowFileSearch += query => ShowFileSearch(query, sourceWindow: radialMenuPopup.SourceWindow, selectAll: string.IsNullOrEmpty(query));
                 _ = radialMenuPopup.Handle;
             }
 
@@ -167,6 +167,12 @@ static class Program
             {
                 aiPopup = new AiPopup(configManager, aiInputCapture, aiFileReader, aiClient);
                 aiPopup.ShowAiSettings += ShowAiSettings;
+                aiPopup.BackToPickerRequested += point =>
+                {
+                    var picker = EnsureAiActionPicker();
+                    picker.ShowAtGesturePoint(point);
+                    picker.EnterInteractiveMode();
+                };
                 _ = aiPopup.Handle;
             }
 
@@ -370,7 +376,7 @@ static class Program
             if (dialogQuickBar.Bar.Visible) dialogQuickBar.Bar.Hide();
         }
 
-        async void ShowFileSearch(string query = "", IntPtr sourceWindow = default)
+        async void ShowFileSearch(string query = "", IntPtr sourceWindow = default, bool selectAll = true)
         {
             if (sourceWindow == IntPtr.Zero) sourceWindow = FileDialogNavigator.CaptureForegroundWindow();
             HideInputPanels();
@@ -380,7 +386,7 @@ static class Program
                 if (fileSearchPopup == null || fileSearchPopup.IsDisposed)
                     fileSearchPopup = new FileSearchPopup(configManager, launcher);
                 // The quick bar has already resolved this source window.
-                fileSearchPopup.ShowSearch(query, sourceWindow, detectDialog: false);
+                fileSearchPopup.ShowSearch(query, sourceWindow, detectDialog: false, selectAll: selectAll);
             }
             catch (Exception ex)
             {
@@ -548,10 +554,14 @@ static class Program
                                 PopupWarmup.CreateHiddenHandles(EnsureMiddleClickPopup());
                             break;
                         case 1:
-                            _ = EnsureMainPopup();
+                            if (configManager.Config.RightSwipePresentation == RightSwipePresentation.RadialRing)
+                                _ = EnsureRadialMenuPopup();
+                            else
+                                _ = EnsureMainPopup();
                             break;
                         case 2:
-                            if (configManager.Config.MiddleClickEnabled) _ = EnsureAiActionPicker();
+                            if (configManager.Config.LeftDragAction == LeftDragAction.AiActionPicker)
+                                _ = EnsureAiActionPicker();
                             break;
                         case 3:
                             fileSearchPopup ??= new FileSearchPopup(configManager, launcher);
@@ -561,6 +571,7 @@ static class Program
                             break;
                         default:
                             popupPrewarmTimer.Stop();
+                            if (radialMenuPopup is { IsDisposed: false }) _ = radialMenuPopup.WarmPreviewIfPreviouslyUsedAsync();
                             if (fileSearchPopup is { IsDisposed: false }) _ = fileSearchPopup.WarmPreviewIfPreviouslyUsedAsync();
                             if (middleClickPopup is { IsDisposed: false }) _ = middleClickPopup.WarmPreviewIfPreviouslyUsedAsync();
                             Perf($"popup-prewarm-done; visible={Application.OpenForms.Cast<Form>().Count(form => form.Visible)}");

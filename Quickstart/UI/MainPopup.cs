@@ -149,8 +149,8 @@ public sealed class MainPopup : Form
         }
         if (viewport == null && _isSearchExpanded && string.IsNullOrWhiteSpace(_searchBox.Text))
             _isSearchExpanded = false;
-        _listView.BackColor = viewport == null ? SystemColors.Window : UiTheme.Surface;
-        _searchPanel.BackColor = viewport == null ? UiTheme.Card : UiTheme.Surface;
+        _listView.BackColor = viewport == null ? SystemColors.Window : UiTheme.Card;
+        _searchPanel.BackColor = UiTheme.Card;
         _separatorPanel.Visible = viewport == null;
         ApplyScaledMetrics();
     }
@@ -180,10 +180,9 @@ public sealed class MainPopup : Form
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         Size = ExpandedPopupLogicalSize;
-        BackColor = UiTheme.Surface;
         Font = UiTheme.CreateFont(9f);
         TopMost = true;
-        FormStyler.ApplyRounded(this);
+        FormStyler.ApplyPopupFrame(this);
         FormStyler.DisablePopupTransitions(this);
         WindowsRecentItemsService.Changed += OnRecentItemsChanged;
 
@@ -191,13 +190,13 @@ public sealed class MainPopup : Form
         {
             Dock = DockStyle.Fill,
             Padding = new Padding(1),
-            BackColor = UiTheme.Border
+            BackColor = UiTheme.Card
         };
 
         var inner = new Panel
         {
             Dock = DockStyle.Fill,
-            BackColor = UiTheme.Surface
+            BackColor = UiTheme.Card
         };
 
         _outerLayout = new TableLayoutPanel
@@ -603,7 +602,7 @@ public sealed class MainPopup : Form
             Font = new Font("Segoe MDL2 Assets", 10f),
             TextAlign = ContentAlignment.MiddleCenter,
             FlatStyle = FlatStyle.Flat,
-            BackColor = UiTheme.Surface,
+            BackColor = UiTheme.Card,
             ForeColor = UiTheme.TextSecondary,
             UseVisualStyleBackColor = false,
             Cursor = Cursors.Hand,
@@ -3627,13 +3626,6 @@ public sealed class MainPopup : Form
             // 文件夹/文件（HitTest/GetItemAt 返回 null）。BufferedListView 自身已开双缓冲。
             return cp;
         }
-    }
-
-    protected override void OnPaintBackground(PaintEventArgs e)
-    {
-        base.OnPaintBackground(e);
-        using var pen = new Pen(UiTheme.Border);
-        e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
     }
 
     protected override void Dispose(bool disposing)

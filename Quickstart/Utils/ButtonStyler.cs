@@ -7,7 +7,7 @@ namespace Quickstart.Utils;
 /// </summary>
 public static class ButtonStyler
 {
-    private const int FlatCornerRadius = 4;
+    private const int FlatCornerRadius = FormStyler.ControlCornerRadius;
 
     public static void ApplyPrimary(Button btn)
     {
@@ -28,13 +28,13 @@ public static class ButtonStyler
     {
         ConfigureButton(
             btn,
-            backColor: Color.FromArgb(249, 249, 249),
-            foreColor: Color.FromArgb(48, 48, 48),
-            hoverBackColor: Color.FromArgb(238, 238, 238),
-            pressedBackColor: Color.FromArgb(229, 229, 229),
-            borderColor: Color.Transparent,
-            hoverBorderColor: Color.FromArgb(220, 220, 220),
-            pressedBorderColor: Color.FromArgb(210, 210, 210),
+            backColor: UiTheme.Card,
+            foreColor: UiTheme.TextPrimary,
+            hoverBackColor: UiTheme.ButtonHoverFill,
+            pressedBackColor: UiTheme.ButtonPressedFill,
+            borderColor: UiTheme.Border,
+            hoverBorderColor: UiTheme.Border,
+            pressedBorderColor: UiTheme.Divider,
             highlightColor: Color.Transparent,
             cornerRadius: FlatCornerRadius);
     }
